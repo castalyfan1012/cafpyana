@@ -316,15 +316,14 @@ def extract_reco(evtdf, stage_idx, il):
     rp = evtdf["rec"]["dlp"]["particles"]
     ke_c = ('ke', '') if ('ke', '') in rp.columns else 'ke'
     pid_c = ('pid', '') if ('pid', '') in rp.columns else 'pid'
-    cal_c = ('calo_ke', '') if ('calo_ke', '') in rp.columns else 'calo_ke'
 
     ele = rp[rp.index.droplevel(-1).isin(stage_idx) & (rp[pid_c] == 1)]
     if ele.empty:
         return {'reco_ke': np.array([]), 'reco_costheta': np.array([]),
                 'reco_p': np.array([])}
 
-    ke_src = ele[cal_c] if cal_c in ele.columns else ele[ke_c]
-    lead_idx = ke_src.groupby(level=il).idxmax().dropna()
+    # `ke` (for SPINE showers ke == calo_ke)
+    lead_idx = ele[ke_c].groupby(level=il).idxmax().dropna()
     if lead_idx.empty:
         return {'reco_ke': np.array([]), 'reco_costheta': np.array([]),
                 'reco_p': np.array([])}
@@ -332,7 +331,7 @@ def extract_reco(evtdf, stage_idx, il):
     lmi = pd.MultiIndex.from_tuples(lead_idx.values, names=ele.index.names)
     ld = ele.loc[lmi]
     ld.index = lead_idx.index
-    reco_ke = ld[cal_c if cal_c in ld.columns else ke_c].dropna()
+    reco_ke = ld[ke_c].dropna()
     reco_p = np.sqrt(((reco_ke + _m_e) ** 2 - _m_e ** 2).clip(0))
 
     try:
@@ -438,7 +437,8 @@ def load_offbeam_data(offbeam_file, data_file, final_stage=None, verbose=True):
 
     Returns dict with keys:
         scale, cut_flow, reco_final, reco_topo, reco_fv,
-        vertex, flash_pe / flash_ratio (total/hypo PE) {stage: values}, mult, shower_vars, sb_idx, sb_reco, sb_shower_vars
+        vertex, flash_pe / flash_ratio (total/hypo PE) {stage: values}, mult, shower_vars, sb_idx, sb_reco, sb_frame
+        (photon sideband, see build_sideband_idx_and_reco)
     """
     import nue_selection as nue_sel
     import nue_helpers as nh
@@ -498,13 +498,14 @@ def load_offbeam_data(offbeam_file, data_file, final_stage=None, verbose=True):
     topo_idx = cut_flow['single_electron']['inter_index']
     shower_vars = {}
     for col_key in [('primary_scores', 'I1'), ('pid_scores', 'I1'),
-                    ('vertex_distance', ''), ('start_dedx', ''), ('calo_ke', '')]:
+                    ('vertex_distance', ''), ('start_dedx', '')]:
         vals = nh._get_leading_electron_var(evtdf, col_key, topo_idx, il)
         shower_vars[col_key[0]] = vals.dropna().values if not vals.empty else np.array([])
 
-    # Sideband
-    sb_idx, sb_reco, sb_shower_vars = build_sideband_idx_and_reco(
-        evtdf, topo_idx, il, extract_reco)
+    # Photon sideband (before the topology cut)
+    sb_idx, sb_reco, sb_frame = build_sideband_idx_and_reco(
+        evtdf, cut_flow[nue_sel.SIDEBAND_STAGE]['inter_index'],
+        cut_flow[_final_stage(final_stage)]['inter_index'])
 
     del evtdf; gc.collect()
 
@@ -513,8 +514,7 @@ def load_offbeam_data(offbeam_file, data_file, final_stage=None, verbose=True):
                 reco_fv=reco_fv, vertex=vertex, flash_pe=flash_pe,
                 flash_ratio=flash_ratio, mult=mult,
                 shower_vars=shower_vars,
-                sb_idx=sb_idx, sb_reco=sb_reco,
-                sb_shower_vars=sb_shower_vars)
+                sb_idx=sb_idx, sb_reco=sb_reco, sb_frame=sb_frame)
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -623,57 +623,49 @@ def load_lowE_sample(lowe_file, target_pot, data_total_pot, final_stage=None, ve
 # 8.  Sideband builder
 # ══════════════════════════════════════════════════════════════════════════════
 
-def build_sideband_idx_and_reco(evtdf, topo_idx, il, extract_reco_fn):
-    """Build photon-enriched sideband index and extract reco dict."""
+def build_sideband_idx_and_reco(evtdf, stage_idx, final_idx):
+    """
+    Photon sideband (definition: nue_selection.photon_sideband_mask, before the topology cut).
+
+    stage_idx : interactions at nue_selection.SIDEBAND_STAGE ('fiducial')
+    final_idx : interactions passing the final selection (removed → sideband ⟂ signal region)
+
+    Returns
+    -------
+    sb_idx  : interaction index of the sideband
+    sb_reco : {'reco_ke', 'reco_costheta', 'reco_p'} of the LEADING e/γ SHOWER of the sideband events
+    sb_frame: leading-shower table (nue_selection.leading_em_shower) of every stage_idx interaction with
+              a shower ≥ ELECTRON_THRESHOLD_MEV, final selection removed, + bool column 'in_sb'.
+              N-1 plots: sb_frame[photon_sideband_mask(sb_frame, skip=('dedx',))] etc.
+    """
     import nue_selection as _ns
-    import nue_helpers as nh
 
-    rp = nh.reco_particles(evtdf)._df
-    ke_c = ('ke', '') if ('ke', '') in rp.columns else 'ke'
-    pi_c = ('pid', '') if ('pid', '') in rp.columns else 'pid'
-
-    ld = _ns.leading_primary_electron(evtdf)
-    ld = ld[ld.index.isin(topo_idx)]
-    if ld.empty:
-        empty = pd.Index([])
-        return empty, {k: np.array([]) for k in ['reco_ke', 'reco_costheta', 'reco_p']}, {}
-
-    sb = pd.Series(True, index=ld.index)
-    vd_c = ('vertex_distance', '')
-    ps_c = ('pid_scores', 'I1')
-    dx_c = ('start_dedx', '')
-    if vd_c in ld.columns:
-        sb &= (ld[vd_c] > _ns.THRESH_VERTEX_DIST)
-    if ps_c in ld.columns:
-        sb &= (ld[ps_c] < _ns.THRESH_PID_SCORE)
-    if dx_c in ld.columns:
-        sb &= (ld[dx_c] > _ns.THRESH_SB_DEDX_LO) & (ld[dx_c] < _ns.THRESH_SB_DEDX_HI)
-
-    sb_idx = ld.index[sb]
-    reco = extract_reco_fn(evtdf, sb_idx, il)
-
-    shower_vars = {}
-    for col_key in [('primary_scores', 'I1'), ('pid_scores', 'I1'),
-                    ('vertex_distance', ''), ('start_dedx', ''), ('calo_ke', '')]:
-        vals = nh._get_leading_electron_var(evtdf, col_key, sb_idx, il)
-        shower_vars[col_key[0]] = vals.dropna().values if not vals.empty else np.array([])
-
-    return sb_idx, reco, shower_vars
+    lead = _ns.leading_em_shower(evtdf, stage_idx)
+    lead = lead[(lead['ke'] >= _ns.ELECTRON_THRESHOLD_MEV) & ~lead.index.isin(final_idx)].copy()
+    lead['in_sb'] = _ns.photon_sideband_mask(lead)
+    sb = lead[lead['in_sb']]
+    reco = {'reco_ke': sb['ke'].dropna().values,
+            'reco_costheta': sb['costheta'].dropna().values,
+            'reco_p': sb['p'].dropna().values}
+    return sb.index, reco, lead
 
 
 # ══════════════════════════════════════════════════════════════════════════════
 # 9.  lowE auxiliary extractors (mult, shower vars, sideband)
 # ══════════════════════════════════════════════════════════════════════════════
 
-def extract_lowE_extras(lowE_data, extract_reco_fn=None):
+def extract_lowE_extras(lowE_data, extract_reco_fn=None, final_stage=None):
     """Extract multiplicity, shower vars, and sideband from lowE sample.
 
     Parameters
     ----------
-    lowE_data : dict returned by load_lowE_sample
+    lowE_data   : dict returned by load_lowE_sample
+    final_stage : last selection stage (default nue_selection.CUT_NAMES_MORE[-1]); its events are
+                  removed from the sideband
 
     Returns updated lowE_data dict with added keys:
-        mult, shower_vars, sb_idx, sb_reco, sb_shower_vars
+        mult, shower_vars, sb_idx, sb_reco (leading-shower kinematics), sb_frame (see
+        build_sideband_idx_and_reco)
     """
     import nue_helpers as nh
 
@@ -698,26 +690,21 @@ def extract_lowE_extras(lowE_data, extract_reco_fn=None):
     # Shower vars at topology
     shower_vars = {}
     for col_key in [('primary_scores', 'I1'), ('pid_scores', 'I1'),
-                    ('vertex_distance', ''), ('start_dedx', ''), ('calo_ke', '')]:
+                    ('vertex_distance', ''), ('start_dedx', '')]:
         vals = nh._get_leading_electron_var(evtdf, col_key, topo_idx, il)
         shower_vars[col_key[0]] = vals.dropna().values if not vals.empty else np.array([])
 
-    # Sideband
-    sb_idx, sb_reco, sb_shower_vars = build_sideband_idx_and_reco(
-        evtdf, topo_idx, il, extract_reco_fn)
-
-    def _reco_dict(idx):
-        return {
-            'reco_ke': lowE_data['reco_ke'].reindex(idx).dropna().values,
-            'reco_costheta': lowE_data['reco_cos'].reindex(idx).dropna().values,
-            'reco_p': lowE_data['reco_p'].reindex(idx).dropna().values,
-        }
+    # Photon sideband (before the topology cut); kinematics = leading e/γ shower
+    import nue_selection as _ns
+    sb_idx, sb_reco, sb_frame = build_sideband_idx_and_reco(
+        evtdf, cut_flow[_ns.SIDEBAND_STAGE]['inter_index'],
+        cut_flow[_final_stage(final_stage)]['inter_index'])
 
     lowE_data['mult'] = mult
     lowE_data['shower_vars'] = shower_vars
     lowE_data['sb_idx'] = sb_idx
-    lowE_data['sb_reco'] = _reco_dict(sb_idx)
-    lowE_data['sb_shower_vars'] = sb_shower_vars
+    lowE_data['sb_reco'] = sb_reco
+    lowE_data['sb_frame'] = sb_frame
     return lowE_data
 
 
@@ -1010,6 +997,49 @@ def chi2_pvalue(observed, expected, cov_matrix=None, stat_errors=None):
     ndof = n
     pval = float(1.0 - chi2_dist.cdf(chi2_val, ndof))
     return chi2_val, ndof, pval
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# "SBND Internal" label — switched on/off (and its text set) in the first cell of every notebook:
+#     SHOW_INTERNAL_LABEL = True;  INTERNAL_LABEL_TEXT = 'SBND Internal'
+#     nh.set_internal_label(SHOW_INTERNAL_LABEL, INTERNAL_LABEL_TEXT)
+# The data/MC plotting functions place it right under their info / χ² text (add_internal_label);
+# every other saved figure gets it in the top-right corner of the canvas (stamp_internal_label,
+# called by the save functions), so no plot is saved without it while the switch is on.
+# ══════════════════════════════════════════════════════════════════════════════
+INTERNAL_LABEL = {'show': True, 'text': 'SBND Internal', 'color': 'gray'}
+
+
+def set_internal_label(show=True, text='SBND Internal', color='gray'):
+    INTERNAL_LABEL.update(show=bool(show), text=str(text), color=color)
+    return dict(INTERNAL_LABEL)
+
+
+def add_internal_label(ax, below=None, x=0.98, y=0.98, ha=None, fontsize=None, pad=3):
+    """Bold gray label inside `ax`, same font size as the axes title.
+    below : a Text / Legend artist → placed just under it, aligned like it (e.g. under the χ²/p text);
+            None → at axes fraction (x, y), top-aligned."""
+    if not INTERNAL_LABEL['show'] or ax is None:
+        return None
+    fs = fontsize or ax.title.get_fontsize()
+    kw = dict(fontsize=fs, fontweight='bold', color=INTERNAL_LABEL['color'], zorder=20, va='top')
+    if below is not None:
+        ha = ha or (below.get_ha() if hasattr(below, 'get_ha') else 'left')
+        t = ax.annotate(INTERNAL_LABEL['text'], xy=({'left': 0, 'center': 0.5, 'right': 1}[ha], 0),
+                        xycoords=below, xytext=(0, -pad), textcoords='offset points', ha=ha, **kw)
+    else:
+        t = ax.text(x, y, INTERNAL_LABEL['text'], transform=ax.transAxes, ha=ha or 'right', **kw)
+    ax.figure._sbnd_internal = True
+    return t
+
+
+def stamp_internal_label(fig, fontsize=12):
+    """Fallback for figures whose plotting code did not place the label: top-right of the canvas."""
+    if not INTERNAL_LABEL['show'] or fig is None or getattr(fig, '_sbnd_internal', False):
+        return None
+    fig._sbnd_internal = True
+    return fig.text(0.995, 0.995, INTERNAL_LABEL['text'], ha='right', va='top', fontsize=fontsize,
+                    fontweight='bold', color=INTERNAL_LABEL['color'], zorder=20)
 
 
 def chi2_text(observed, expected, cov_matrix=None, stat_errors=None, label=""):
@@ -1375,13 +1405,19 @@ def knob_sources(wgt_full, tag='', skip_families=('g4',)):
 def knob_weights(wgt_full, src, n_univ=N_UNIV_SIGMA):
     """(N_events, n_univ) universe weights for one source.
     multisim     → the stored universes
-    ±1σ / morph  → universe u: w_u = 1 + (w − 1)·z_u, z_u ~ N(0,1), one z_u per universe,
-                   shared by all events; seeded by the knob name, so main MC, dirt and every
-                   variable get identical throws (morph treated as a ±1σ shift)."""
+    ±1σ / morph  → universe u: w_u = 1 + (w − 1)·z_u with z_u = ±1, exactly half of each sign
+                   (random order, seeded by the knob name, so main MC, dirt and every variable get
+                   identical throws). The histograms are linear in z, so the covariance about the
+                   CV, (1/N) Σ_u (h_u − h_CV)(h_u − h_CV)ᵀ, is exactly Δ·Δᵀ with Δ = h(+1σ) − h_CV —
+                   no throw noise (N(0,1) throws gave σ ± ~7 % per knob with 100 universes).
+                   Morph knobs are treated as a symmetric ±1σ shift."""
     if src['dial_type'] == 'multisim':
         return wgt_full[src['cols']]
     w1 = wgt_full[src['cols'][0]].to_numpy(dtype=np.float32)
-    z = np.random.default_rng(_zlib.crc32(str(src['group']).encode())).standard_normal(n_univ)
+    if n_univ % 2:
+        raise ValueError(f'knob_weights: n_univ must be even for balanced ±1σ throws, got {n_univ}')
+    z = np.random.default_rng(_zlib.crc32(str(src['group']).encode())).permutation(
+        np.repeat([1.0, -1.0], n_univ // 2))
     cols = pd.MultiIndex.from_tuples([(src['group'], f'univ_{u}') for u in range(n_univ)])
     return pd.DataFrame(1.0 + (w1[:, None] - 1.0) * z[None, :].astype(np.float32),
                         index=wgt_full.index, columns=cols)

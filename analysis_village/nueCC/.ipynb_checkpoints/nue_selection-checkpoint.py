@@ -117,7 +117,7 @@ if _unknown:
     raise ValueError(f"CUT_NAMES_MORE has cuts not defined in SHOWER_CUTS: {_unknown}")
 CUT_LABELS_MORE = [CUT_LABEL_MAP[c] for c in CUT_NAMES_MORE]
 
-THRESH_SB_DEDX_LO = 3.0   # MeV/cm — sideband dE/dx lower bound
+THRESH_SB_DEDX_LO = 3.2   # MeV/cm — sideband dE/dx lower bound
 THRESH_SB_DEDX_HI = 6.0   # MeV/cm — sideband dE/dx upper bound
 
 

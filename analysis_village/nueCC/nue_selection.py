@@ -33,6 +33,7 @@ valid_flashmatch (matches C++ definition)
     When None, falls back to the proxy:  is_flash_matched == 1  AND  flash_total_pe > 0
 """
 
+import os
 import numpy as np
 import pandas as pd
 from tqdm.auto import tqdm
@@ -56,6 +57,14 @@ PID_MUON     = 2
 PID_PION     = 3
 PID_PROTON   = 4
 
+# ── Flash matching on/off ─────────────────────────────────────────────────────
+# False = no-FM test (opt0finder issue): the valid_flashmatch stage passes everything, and the
+# inputs must be the *_nofm dfs (makedf/nueCC_*_nofm.py; the nominal evt is already FM-preselected).
+# nue_config.py then also switches every input / output path to its _nofm version.
+# Set it here, or with the environment variable NUECC_NO_FM=1 before the kernel starts.
+APPLY_FLASH_MATCH = os.environ.get("NUECC_NO_FM", "0") != "1"
+RUN_TAG = "" if APPLY_FLASH_MATCH else "_nofm"     # file / directory suffix of the no-FM test
+
 # ── Cut names / labels ────────────────────────────────────────────────────────
 CUT_NAMES = [
     "precut",
@@ -65,7 +74,7 @@ CUT_NAMES = [
 ]
 CUT_LABELS = [
     "No cut",
-    "Flash match",
+    "Flash match" if APPLY_FLASH_MATCH else "Flash match (not applied)",
     "In FV",
     "Final state topology",
 ]
@@ -117,7 +126,16 @@ if _unknown:
     raise ValueError(f"CUT_NAMES_MORE has cuts not defined in SHOWER_CUTS: {_unknown}")
 CUT_LABELS_MORE = [CUT_LABEL_MAP[c] for c in CUT_NAMES_MORE]
 
-THRESH_SB_DEDX_LO = 3.0   # MeV/cm — sideband dE/dx lower bound
+# ── Photon sideband (the ONLY definition; nue_helpers, nue_syst and nue_analysis all use it) ──
+# Stage: SIDEBAND_STAGE = fiducial (precut + flash match + FV), i.e. BEFORE the single-electron
+# topology cut. Particle: leading e/γ shower = highest-`ke` reco particle with SPINE PID photon or
+# electron (any primary flag), KE ≥ ELECTRON_THRESHOLD_MEV. The three electron-ID cuts turned around:
+#   conversion gap     > THRESH_VERTEX_DIST                     (signal: <)
+#   electron PID score < THRESH_PID_SCORE                       (signal: >)
+#   THRESH_SB_DEDX_LO  < start dE/dx < THRESH_SB_DEDX_HI        (signal: THRESH_DEDX_LO–THRESH_DEDX)
+# Interactions that pass the final selection are removed (see photon_sideband_mask).
+SIDEBAND_STAGE    = "fiducial"
+THRESH_SB_DEDX_LO = 3.2   # MeV/cm — sideband dE/dx lower bound
 THRESH_SB_DEDX_HI = 6.0   # MeV/cm — sideband dE/dx upper bound
 
 
@@ -303,6 +321,12 @@ def build_cut_flow(evtdf, flash_times_df=None):
                 "particle_mask": pd.Series(True, index=evtdf.index),
             }
 
+        elif step == "valid_flashmatch" and not APPLY_FLASH_MATCH:
+            results["valid_flashmatch"] = {          # no-FM test: pass-through stage
+                "inter_index":   current,
+                "particle_mask": _pmask(current),
+            }
+
         elif step == "valid_flashmatch":
             ri = reco_interactions(evtdf)
 
@@ -409,6 +433,64 @@ def leading_primary_electron(evtdf):
     return lead
 
 
+def _pcol(df, name, sub=""):
+    """Column (name, sub) of a reco-particle frame, or None."""
+    return (name, sub) if (name, sub) in df.columns else None
+
+
+def leading_em_shower(evtdf, inter_idx=None):
+    """
+    One row per interaction: the leading e/γ shower (highest-`ke` reco particle with SPINE PID
+    photon or electron, any primary flag) — the particle the photon sideband cuts on.
+    Columns: ke, p, costheta, vertex_distance, start_dedx, pid_score (electron PID softmax),
+    pid, is_primary.  Index = interaction levels.  inter_idx: restrict to these interactions.
+    """
+    il    = inter_levels(evtdf)
+    rp_df = reco_particles(evtdf)._df
+    m = rp_df[("pid", "")].isin([PID_PHOTON, PID_ELECTRON]) & rp_df[("ke", "")].notna()
+    if inter_idx is not None:
+        m &= rp_df.index.droplevel(-1).isin(inter_idx)
+    sub = rp_df.loc[m]
+    cols = ["ke", "p", "costheta", "vertex_distance", "start_dedx", "pid_score", "pid", "is_primary"]
+    if sub.empty:
+        return pd.DataFrame(columns=cols, dtype=float)
+    lead_i = sub[("ke", "")].groupby(level=il).idxmax().dropna()
+    ld = sub.loc[pd.MultiIndex.from_tuples(list(lead_i.values), names=sub.index.names)]
+    out = pd.DataFrame(index=lead_i.index)
+    for name, (f, s) in {"ke": ("ke", ""), "p": ("p", ""), "vertex_distance": ("vertex_distance", ""),
+                         "start_dedx": ("start_dedx", ""), "pid_score": ("pid_scores", "I1"),
+                         "pid": ("pid", ""), "is_primary": ("is_primary", "")}.items():
+        c = _pcol(ld, f, s)
+        out[name] = pd.to_numeric(ld[c], errors="coerce").to_numpy(float) if c else np.nan
+    mom = [next((c for c in (("momentum", a), ("momentum", b)) if c in ld.columns), None)
+           for a, b in (("I0", "x"), ("I1", "y"), ("I2", "z"))]
+    if all(c is not None for c in mom):
+        v = ld[mom].to_numpy(float)
+        n = np.linalg.norm(v, axis=1)
+        out["costheta"] = np.where(n > 0, v[:, 2] / np.where(n > 0, n, 1), np.nan)
+    else:
+        out["costheta"] = np.nan
+    return out[cols]
+
+
+def photon_sideband_mask(lead, skip=()):
+    """
+    Bool Series on the rows of a leading_em_shower frame: True = photon sideband.
+    skip: cuts to leave out, any of 'gap', 'pid', 'dedx' — for N-1 plots
+    (e.g. skip=('dedx',) → the dE/dx distribution of events passing the other two cuts).
+    The KE threshold is always applied. Final-selection events must be removed by the caller
+    (the leading shower is not always the selection electron).
+    """
+    m = lead["ke"] >= ELECTRON_THRESHOLD_MEV
+    if "gap" not in skip:
+        m &= lead["vertex_distance"] > THRESH_VERTEX_DIST
+    if "pid" not in skip:
+        m &= lead["pid_score"] < THRESH_PID_SCORE
+    if "dedx" not in skip:
+        m &= (lead["start_dedx"] > THRESH_SB_DEDX_LO) & (lead["start_dedx"] < THRESH_SB_DEDX_HI)
+    return m.fillna(False).astype(bool)
+
+
 def _shower_cut_pass(step, lead):
     """Interaction-level boolean Series: True = leading primary electron passes `step`."""
     if step not in SHOWER_CUTS:
@@ -503,6 +585,24 @@ def signal_nu_keys(truth_info):
     idx = truth_info.index
     lvls = [idx.get_level_values(i) for i in range(idx.nlevels - 1)]
     return pd.MultiIndex.from_arrays(lvls + [truth_info["mct_index"].to_numpy()])
+
+
+def fm_stage_mask(truth_info):
+    """truth_info rows passing the flash-match stage (all reconstructed rows when
+    APPLY_FLASH_MATCH is False)."""
+    if APPLY_FLASH_MATCH:
+        return truth_info["passed_fm"].astype(bool)
+    if "is_truth_only" in truth_info:
+        return ~truth_info["is_truth_only"].astype(bool)
+    return pd.Series(True, index=truth_info.index)
+
+
+def fv_stage_mask(truth_info):
+    """truth_info rows passing the FV stage: FM & reco FV (= passed_presel) nominally, reco FV
+    alone without FM (passed_presel then also holds the e/γ size preselection of the no-FM evt)."""
+    if APPLY_FLASH_MATCH:
+        return truth_info["passed_presel"].astype(bool)
+    return truth_info["passed_fv_reco"].astype(bool)
 
 
 def signal_selected_mask(truth_info, stage_idx):

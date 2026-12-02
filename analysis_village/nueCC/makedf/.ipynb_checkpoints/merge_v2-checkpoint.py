@@ -39,9 +39,9 @@ from tqdm import tqdm
 
 
 # ── ACTIVE ────────────────────────────────────────────────────────────────
-INPUT_PATTERN = "/pnfs/sbnd/scratch/users/castalyf/cafpyana_out/dfs/2026_11_03_174806__mc1e20_nueCC_syst_2610/mc*.df"
-OUTPUT_FILE   = "/exp/sbnd/data/users/castalyf/nue_sel/production_files/gen1_v2610/mc1e20_nueCC_syst_2610.df"
-JOB_LIST      = "/exp/sbnd/data/users/castalyf/nue_sel/production_files/gen1_v2610/nueCC_joblist_v3.txt"
+INPUT_PATTERN = "/pnfs/sbnd/scratch/users/castalyf/cafpyana_out/dfs/2026_11_09_193517__mc1e20_nueCC/mc*.df"
+OUTPUT_FILE   = "/exp/sbnd/data/users/castalyf/nue_sel/production_files/gen1_v2611/mc1e20_nueCC.df"
+JOB_LIST      = "/exp/sbnd/data/users/castalyf/nue_sel/production_files/gen1/nueCC_joblist_v3.txt"
 
 XROOTD_REDIRECTOR = "root://fndca1.fnal.gov:1094/"
 WRITE_BATCH = 50
@@ -74,10 +74,17 @@ def fetch_file(p, tmpdir, r, local=False):
     lf = os.path.join(tmpdir, os.path.basename(p))
     if os.path.exists(lf): return lf
     url = pnfs_to_xrootd(p, r)
-    res = subprocess.run(["xrdcp","-f","--nopbar",url,lf],
-                         capture_output=True, text=True, timeout=600)
-    if res.returncode: raise RuntimeError(f"xrdcp: {res.stderr.strip()}")
-    return lf
+    err = ""
+    for attempt in range(3):                      # retry transient xrootd failures
+        try:
+            res = subprocess.run(["xrdcp","-f","--nopbar",url,lf],
+                                 capture_output=True, text=True, timeout=600)
+            if res.returncode == 0: return lf
+            err = res.stderr.strip()
+        except subprocess.TimeoutExpired:
+            err = "timeout (600 s)"
+        _rm(lf); time.sleep(10 * (attempt + 1))
+    raise RuntimeError(f"xrdcp failed 3x: {err}")
 
 def _rm(p):
     try: os.remove(p)
@@ -217,6 +224,7 @@ def _run(args, mc_file_map, tmpdir):
     os.makedirs(os.path.dirname(args.output) or '.', exist_ok=True)
     if os.path.exists(args.output): os.remove(args.output)
 
+    failed2 = set()                         # files that fail in pass 2 (after a good scan)
     accs   = {kt: [] for kt in key_types}   # per-key-type accumulator
     counts = {kt: 0  for kt in key_types}   # chunks read
     sub_i  = {kt: 0  for kt in key_types}   # sub-key write index
@@ -225,7 +233,9 @@ def _run(args, mc_file_map, tmpdir):
     for ji, fp in tqdm(items, desc="Read+Write"):
         if fp in failed: continue
         try: local = fetch_file(fp, tmpdir, args.xrootd, args.local)
-        except: continue
+        except Exception as e:
+            tqdm.write(f"  SKIP (pass 2): {os.path.basename(fp)} — {e}")
+            failed2.add(fp); continue
         try:
             with pd.HDFStore(local, mode='r') as store:
                 rk = [k.lstrip('/') for k in store.keys()]
@@ -237,7 +247,8 @@ def _run(args, mc_file_map, tmpdir):
                         counts[kt] += 1
                         del df
         except Exception as e:
-            tqdm.write(f"  SKIP: {os.path.basename(fp)} — {e}")
+            tqdm.write(f"  SKIP (pass 2): {os.path.basename(fp)} — {e}")
+            failed2.add(fp)
         finally:
             if not args.local: _rm(os.path.join(tmpdir, os.path.basename(fp)))
 
@@ -265,8 +276,18 @@ def _run(args, mc_file_map, tmpdir):
               f"{totals[kt]:>12,} rows")
     print(f"\nDone in {elapsed:.1f}s — output: {size_mb:.1f} MB")
     if failed:
-        print(f"\nSkipped {len(failed)} file(s):")
+        print(f"\nSkipped in pass 1 (scan) {len(failed)} file(s):")
         for f in sorted(failed): print(f"  {f}")
+    # Completeness check: every scanned (job, ntuple) pair must be written.
+    # A mismatch means pass 2 lost files (e.g. the xrootd token expired mid-run).
+    n_written = totals.get('histpotdf', None)
+    if failed2 or (n_written is not None and n_written != len(smap)):
+        print(f"\n*** INCOMPLETE MERGE: {len(failed2)} file(s) failed in pass 2; "
+              f"histpotdf rows written = {n_written} vs {len(smap)} scanned (job,ntuple) pairs ***")
+        for f in sorted(failed2): print(f"  {f}")
+        print("Renew the token (htgettoken) and re-run; do NOT use this output.")
+        sys.exit(1)
+    print(f"\nComplete: {len(smap)} (job,ntuple) pairs written.")
 
 
 if __name__ == "__main__":

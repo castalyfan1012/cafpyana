@@ -20,6 +20,7 @@ from nue_helpers import (
     inter_levels, chi2_pvalue, chi2_text, annotate_chi2,
     _get_leading_electron_var, _by_cat_generic,
     PID_NAMES, PID_COLORS,
+    INTERNAL_LABEL, set_internal_label, add_internal_label, stamp_internal_label,
 )
 
 
@@ -33,6 +34,7 @@ def save_plot(name, fig=None, folder_name="plots", dpi=150):
     if fig is None:
         fig = plt.gcf()
     fig.tight_layout()
+    stamp_internal_label(fig)
     fig.savefig(f"{folder_name}/{name}.png", dpi=dpi, bbox_inches="tight")
 
 
@@ -509,6 +511,25 @@ DATAMC_TEXT_FS = 10          # gray info text (POT, totals, χ², Σ data/pred);
 DATAMC_HEADROOM = 1.6        # y-axis top = HEADROOM × max(prediction, data): room for the legend
 
 
+def mc_legend_label(label, total, grand_total):
+    """Legend entry of a stacked prediction component: 'label [events] (fraction of the stack)'."""
+    pct = f"{total / grand_total:.1%}" if grand_total > 0 else "0.0%"
+    return f"{label} [{total:.1f}] ({pct})"
+
+
+def data_legend_label(n_events, label='On-beam data'):
+    """Legend entry of the data points: 'label [events]'."""
+    return f"{label} [{int(round(float(n_events)))}]"
+
+
+def ratio_band(ax, edges, frac, **kw):
+    """Fractional uncertainty band 1 ± frac in a ratio panel, drawn over the FULL width of every bin
+    (first edge to last edge; fill_between on bin centres stops half a bin short at both ends)."""
+    frac = np.nan_to_num(np.asarray(frac, dtype=float))
+    kw = {'alpha': 0.2, 'color': 'gray', 'lw': 0, **kw}
+    return ax.stairs(1 + frac, np.asarray(edges, dtype=float), baseline=1 - frac, fill=True, **kw)
+
+
 def plot_stacked_hist(series_list, labels, colors, bins, weights=None,
                       xlabel="", ylabel="Events / bin", title="",
                       density=False, ax=None, data_series=None,
@@ -548,17 +569,15 @@ def plot_stacked_hist(series_list, labels, colors, bins, weights=None,
 
     # Build annotated labels: (events, fraction of everything stacked)
     annotated_labels = []
-    for i, (lbl, tot) in enumerate(zip(labels, cat_totals)):
-        parts = [lbl]
-        if show_counts or show_percentage:
-            inner = []
-            if show_counts:
-                inner.append(f"{tot:.1f}")
-            if show_percentage:
-                if grand_total > 0:
-                    inner.append(f"{tot / grand_total:.1%}")
-            parts.append(f"({', '.join(inner)})")
-        annotated_labels.append(" ".join(parts))
+    for lbl, tot in zip(labels, cat_totals):
+        if show_counts and show_percentage:
+            annotated_labels.append(mc_legend_label(lbl, tot, grand_total))
+        elif show_counts:
+            annotated_labels.append(f"{lbl} [{tot:.1f}]")
+        elif show_percentage and grand_total > 0:
+            annotated_labels.append(f"{lbl} ({tot / grand_total:.1%})")
+        else:
+            annotated_labels.append(lbl)
 
     # Always stack in given order (signal at bottom)
     x_list = [c[0] for c in clean]
@@ -572,6 +591,7 @@ def plot_stacked_hist(series_list, labels, colors, bins, weights=None,
             label='_nolegend_', color=col_list,
             stacked=True, histtype="stepfilled", density=density, **hist_kw)
 
+    counts = None
     if data_series is not None:
         d = np.asarray(data_series, dtype=float)
         d = d[~np.isnan(d)]
@@ -591,7 +611,7 @@ def plot_stacked_hist(series_list, labels, colors, bins, weights=None,
     if data_series is not None:
         legend_handles.append(mlines.Line2D([], [], color='black', marker='o',
                                             linestyle='None', markersize=4))
-        legend_labels_out.append(data_label)
+        legend_labels_out.append(data_legend_label(counts.sum(), data_label))
 
     side = _best_legend_side([c[0] for c in clean], [c[1] for c in clean], bins_arr)
     ax.legend(legend_handles, legend_labels_out, fontsize=DATAMC_LEGEND_FS, ncol=1,
@@ -609,8 +629,9 @@ def plot_stacked_hist(series_list, labels, colors, bins, weights=None,
     if pot_label:
         info_lines.append(pot_label)
     info_lines.append(f"Total MC events: {grand_total:.0f}")
-    ax.text(info_x, 0.98, "\n".join(info_lines), transform=ax.transAxes,
-            va="top", ha=info_ha, fontsize=DATAMC_TEXT_FS, color="gray", linespacing=1.15)
+    _info = ax.text(info_x, 0.98, "\n".join(info_lines), transform=ax.transAxes,
+                    va="top", ha=info_ha, fontsize=DATAMC_TEXT_FS, color="gray", linespacing=1.15)
+    add_internal_label(ax, below=_info)
 
     if chi2_info is not None:
         annotate_chi2(ax, **chi2_info)
@@ -628,7 +649,16 @@ def plot_unblinding_var(mc_vals, data_vals, truth_cat, bins, xlabel,
                         offbeam_vals=None, offbeam_weight=None,
                         dirt_vals=None, dirt_weight=None,
                         display_cats=None, savefig_fn=None, filename=None,
-                        cut_val=None, cut_dir=None, save_subdir='unblinding'):
+                        cut_val=None, cut_dir=None, save_subdir='unblinding',
+                        mc_weights=None, offbeam_label=None, logx=False, logy=False):
+    """Stacked data/MC plot with ratio panel.
+
+    Optional (defaults keep the original behaviour):
+      mc_weights    : Series on the index of mc_vals — extra per-entry MC weight (e.g. a prescale),
+                      multiplied with pot_scale_data
+      offbeam_label : legend label of the off-beam component (e.g. 'In-time cosmic MC')
+      logx / logy   : log x axis (bins should then be log-spaced, > 0) / log y axis
+    """
     if display_cats is None:
         display_cats = [0, 1, 2, 3, 4, 5, 6, 7]
 
@@ -641,9 +671,14 @@ def plot_unblinding_var(mc_vals, data_vals, truth_cat, bins, xlabel,
 
     mc_hists, mc_labels, mc_colors, mc_totals = [], [], [], []
     for cat in display_cats:
-        vals = _by_cat_generic(mc_vals, truth_cat, cat)
-        h, _ = np.histogram(vals, bins=bins_arr,
-                            weights=np.full(len(vals), pot_scale_data))
+        if mc_weights is None:
+            vals = _by_cat_generic(mc_vals, truth_cat, cat)
+            wts = np.full(len(vals), pot_scale_data)
+        else:
+            m = (truth_cat.reindex(mc_vals.index) == cat) & mc_vals.notna()
+            vals = mc_vals[m].to_numpy(float)
+            wts = mc_weights.reindex(mc_vals.index)[m].to_numpy(float) * pot_scale_data
+        h, _ = np.histogram(vals, bins=bins_arr, weights=wts)
         mc_hists.append(h)
         mc_labels.append(CAT_LABELS[cat])
         mc_colors.append(CAT_COLORS[cat])
@@ -728,22 +763,19 @@ def plot_unblinding_var(mc_vals, data_vals, truth_cat, bins, xlabel,
     # Legend
     legend_handles, legend_labels = [], []
     for lbl, col, tot in zip(mc_labels, mc_colors, mc_totals):
-        pct = f"{tot / grand_total:.1%}" if grand_total > 0 else "0%"
         legend_handles.append(mpatches.Patch(facecolor=col, edgecolor='none'))
-        legend_labels.append(f"{lbl} ({tot:.1f}, {pct})")
+        legend_labels.append(mc_legend_label(lbl, tot, grand_total))
 
     if has_dirt:
-        pct = f"{dirt_total / grand_total:.1%}" if grand_total > 0 else "0%"
         legend_handles.append(mpatches.Patch(facecolor=CAT_COLORS[9], edgecolor='none'))
-        legend_labels.append(f"{CAT_LABELS[9]} ({dirt_total:.1f}, {pct})")
+        legend_labels.append(mc_legend_label(CAT_LABELS[9], dirt_total, grand_total))
     if has_ob:
-        pct = f"{ob_total / grand_total:.1%}" if grand_total > 0 else "0%"
         legend_handles.append(mpatches.Patch(facecolor=CAT_COLORS[8], edgecolor='none'))
-        legend_labels.append(f"{CAT_LABELS[8]} ({ob_total:.1f}, {pct})")
+        legend_labels.append(mc_legend_label(offbeam_label or CAT_LABELS[8], ob_total, grand_total))
     if has_data:
         legend_handles.append(mlines.Line2D([], [], color='black', marker='o',
                                             linestyle='None', markersize=4))
-        legend_labels.append('On-beam data')
+        legend_labels.append(data_legend_label(dc.sum()))
     if frac is not None:
         legend_handles.append(mpatches.Patch(facecolor='gray', edgecolor='black',
                                              alpha=0.25, hatch='///', linewidth=0))
@@ -756,7 +788,15 @@ def plot_unblinding_var(mc_vals, data_vals, truth_cat, bins, xlabel,
                    loc=f'upper {side}', frameon=False)
 
     ymax = max(total_mc.max(), dc.max() if dc is not None else 0)
-    ax_main.set_ylim(bottom=0, top=ymax * DATAMC_HEADROOM)
+    if logy:
+        ax_main.set_yscale('log')
+        _pos = np.r_[total_mc[total_mc > 0], dc[dc > 0] if dc is not None else []]
+        ylo = max(0.5 * _pos.min(), 1e-3) if _pos.size else 1e-3
+        ax_main.set_ylim(ylo, ylo * (max(ymax, ylo * 10) / ylo) ** DATAMC_HEADROOM)
+    else:
+        ax_main.set_ylim(bottom=0, top=ymax * DATAMC_HEADROOM)
+    if logx:
+        ax_main.set_xscale('log')
     ax_main.set_ylabel('Events / bin', fontsize=12)
     ax_main.set_title(fr'SBND $\nu_e$ CC Inclusive — {stage_name}', fontsize=12)
 
@@ -765,9 +805,10 @@ def plot_unblinding_var(mc_vals, data_vals, truth_cat, bins, xlabel,
     info_x = 0.98 if info_side == 'right' else 0.02
 
     header = [f'Data POT: {data_pot:.2e}', f'Total MC events: {grand_total:.0f}']
-    ax_main.text(info_x, 0.98, "\n".join(header),
-                 transform=ax_main.transAxes, fontsize=DATAMC_TEXT_FS, color='gray',
-                 va='top', ha=info_ha, linespacing=1.15)
+    _hdr = ax_main.text(info_x, 0.98, "\n".join(header),
+                        transform=ax_main.transAxes, fontsize=DATAMC_TEXT_FS, color='gray',
+                        va='top', ha=info_ha, linespacing=1.15)
+    add_internal_label(ax_main, below=_hdr)
 
     if has_data:
         dcf = dc.astype(float)
@@ -800,8 +841,7 @@ def plot_unblinding_var(mc_vals, data_vals, truth_cat, bins, xlabel,
         ax_ratio.errorbar(centers, ratio, yerr=rerr, fmt='ko', ms=3, zorder=5)
         ax_ratio.axhline(1.0, color='gray', ls='--', lw=1)
         if frac is not None:
-            ax_ratio.fill_between(centers, 1 - frac, 1 + frac,
-                                  alpha=0.2, color='gray', step='mid')
+            ratio_band(ax_ratio, bins_arr, frac)
         ax_ratio.set_ylim(0, 2)
         ax_ratio.set_ylabel('Data/MC', fontsize=11)
     else:
@@ -976,8 +1016,6 @@ def plot_extra_selection_vars(mc_evtdf, data_evtdf, sel_topo,
                           np.linspace(0, 1, 41), _ns.THRESH_PRIMARY_SCORE, '>'),
         "vertex_dist": (('vertex_distance', ''), "Vertex distance [cm]",
                         np.linspace(0, 20, 41), _ns.THRESH_VERTEX_DIST, '<'),
-        "calo_ke": (('calo_ke', ''), "Leading electron calo KE [MeV]",
-                    np.linspace(0, 2000, 41), None, None),
     }
 
     def _get_var(evtdf_in, col_key, stage_idx, il):
@@ -1193,6 +1231,7 @@ def _unc_finish(ax, vcfg):
     ax.set_ylim(0, ax.get_ylim()[1] * UNC_HEADROOM)
     ax.text(0.99, 0.97, vcfg.pot_label, transform=ax.transAxes,
             ha='right', va='top', fontsize=10, color='gray')
+    add_internal_label(ax, x=0.01, y=0.97, ha='left')   # top-left inside the canvas, mirrors the POT label
 
 
 def plot_fracunc(vcfg, cv_arr, cov_results_var, block_key, categ,
@@ -1355,30 +1394,53 @@ def plot_dial_breakdown(vcfg, sig_cv, rankings, family,
     return fig
 
 
-def plot_cosmic_breakdown(vcfg, sig_cv, ob_h, it_h, total_mc,
+def plot_cosmic_breakdown(vcfg, sig_cv, ob_h, it_h, total_mc, cosmic_covs=None,
                           title=r'SBND $\nu_e$ CC Inclusive',
                           savefig_fn=None, save_subdir='source_breakdown'):
     """
-    Cosmic uncertainty vs kinematic variable, matching the dial-breakdown style.
-    Shows per-bin |offbeam - intime|/total and the conservative envelope.
+    Cosmic uncertainty vs kinematic variable, matching the dial-breakdown style, as a fraction of
+    the total MC prediction (total_mc).
+    cosmic_covs : {'cosmic__stat': covs, 'cosmic__norm': covs} — the covariances that actually
+        enter the total (nue_syst §2.9, background block). Each is drawn as sqrt(diag)/MC with its
+        normalization % (sqrt(ΣV)/ΣMC), plus their quadrature sum.
+    The per-bin |off-beam − in-time|/MC is shown as a dotted diagnostic only (not used in the
+    covariance, which takes the integrated difference with the statistical part subtracted).
     """
-    _eps = 1e-8
-    with np.errstate(divide='ignore', invalid='ignore'):
-        frac_diff = np.where(total_mc > 0, np.abs(ob_h - it_h) / total_mc, 0.0)
-    envelope = np.full(len(frac_diff), np.nanmax(frac_diff))
-    scalar = np.nanmax(frac_diff)
+    def _frac(C):
+        C = np.asarray(C, dtype=float)
+        with np.errstate(divide='ignore', invalid='ignore'):
+            per_bin = np.where(total_mc > 0, np.sqrt(np.diag(C).clip(0)) / total_mc, 0.0)
+        tot = np.sqrt(max(C.sum(), 0.0)) / total_mc.sum() if total_mc.sum() > 0 else 0.0
+        return per_bin, tot
 
     fig, ax = plt.subplots(figsize=UNC_FIGSIZE)
     xe = np.append(vcfg.bins[:-1], vcfg.bins[-1])
+    step = lambda y, **kw: ax.step(xe, np.append(y, y[-1]), where='post', **kw)
+
+    if cosmic_covs:
+        styles = {'cosmic__stat': ('Off-beam stat.', '#9E9E9E'),
+                  'cosmic__norm': ('CORSIKA norm.', '#E91E63')}
+        C_tot = 0.0
+        for key, covs in cosmic_covs.items():
+            C = covs['cov_bs_bs'] if isinstance(covs, dict) else covs
+            C = C.get('cov', C) if isinstance(C, dict) else C
+            C_tot = C_tot + np.asarray(C, dtype=float)
+            fb, ft = _frac(C)
+            lbl, col = styles.get(key, (key, None))
+            step(fb, lw=1.7, color=col, label=f'{lbl} ({ft*100:.1f}%)')
+        fb, ft = _frac(C_tot)
+        step(fb, lw=2.4, ls='--', color='black', label=f'Total cosmic ({ft*100:.1f}%)')
+
+    with np.errstate(divide='ignore', invalid='ignore'):
+        frac_diff = np.where(total_mc > 0, np.abs(ob_h - it_h) / total_mc, 0.0)
     _diff_int = abs((ob_h - it_h).sum()) / total_mc.sum() if total_mc.sum() > 0 else 0.0
-    ax.step(xe, np.append(frac_diff, frac_diff[-1]), where='post', lw=1.7,
-            color='#E91E63', label=f'Per-bin |OB−intime|/MC ({_diff_int*100:.1f}%)')
-    ax.step(xe, np.append(envelope, envelope[-1]), where='post', lw=2.4,
-            ls='--', color='black', label=f'Envelope ({scalar*100:.1f}%)')
+    step(frac_diff, lw=1.2, ls=':', color='#7B1FA2',
+         label=f'|OB−in-time|/MC per bin ({_diff_int*100:.1f}%, diagnostic)')
+
     ax.set_xlabel(vcfg.var_plot_name, fontsize=12)
     ax.set_ylabel('Cosmic fractional uncertainty', fontsize=12)
     ax.set_title(f'{title} — Cosmic breakdown', fontsize=12)
-    unc_legend_right(ax, title='Normalization %')
+    unc_legend_right(ax, title='Normalization % of total MC')
     _unc_finish(ax, vcfg)
     unc_fixed_canvas(fig)
     if savefig_fn:
@@ -1561,13 +1623,16 @@ def plot_handscan_binning(sel_topo, stage_col, var_name,
                           figsize=DATAMC_FIGSIZE,
                           savefig_fn=None, filename=None,
                           save_subdir='designed_binning',
-                          title=r'SBND $\nu_e$ CC Inclusive'):
+                          title=r'SBND $\nu_e$ CC Inclusive',
+                          xlabel=None):
     """
     Stacked histogram + ratio panel with variable-width binning.
     Style matches plot_unblinding_var exactly.
 
     Parameters
     ----------
+    xlabel : x-axis label; default 'Reco leading-e⁻ KE / cosθ' (set it when var_name holds another
+        particle's kinematics, e.g. the leading shower of the photon sideband).
     bins_override : array of physical bin edges. If None, uses defaults.
     display_widths : array of visual widths per bin (len = n_bins).
         If None, uses physical bin widths (linear axis).
@@ -1589,14 +1654,15 @@ def plot_handscan_binning(sel_topo, stage_col, var_name,
         display_cats = [0, 1, 2, 3, 4, 5, 6, 7]
 
     # ── Pick binning ──────────────────────────────────────────────────────
+    _xl_user = xlabel
     if var_name == 'reco_ke':
         bins_arr = (np.asarray(bins_override, dtype=float)
                     if bins_override is not None else LYNN_KE_BINS_MEV.copy())
-        xlabel = r'Reco leading-$e^-$ KE [MeV]'
+        xlabel = _xl_user or r'Reco leading-$e^-$ KE [MeV]'
     elif var_name == 'reco_costheta':
         bins_arr = (np.asarray(bins_override, dtype=float)
                     if bins_override is not None else LYNN_COS_BINS.copy())
-        xlabel = r'Reco leading-$e^-$ $\cos\theta$'
+        xlabel = _xl_user or r'Reco leading-$e^-$ $\cos\theta$'
     else:
         raise ValueError(f"var_name must be 'reco_ke' or 'reco_costheta'")
 
@@ -1745,27 +1811,26 @@ def plot_handscan_binning(sel_topo, stage_col, var_name,
     # ── Legend ────────────────────────────────────────────────────────────
     legend_handles, legend_labels_list = [], []
 
-    # MC categories — fraction of the full prediction (signal % = purity)
+    # MC categories — fraction of the MC-only total (truth cats; signal % = MC purity,
+    # same definition as the selection cut-flow table)
+    mc_only_total = float(sum(mc_totals))
     for lbl, col, tot in zip(mc_labels, mc_colors, mc_totals):
-        pct = f"{tot / grand_total:.1%}" if grand_total > 0 else "0%"
         legend_handles.append(mpatches.Patch(facecolor=col, edgecolor='none'))
-        legend_labels_list.append(f"{lbl} ({tot:.1f}, {pct})")
+        legend_labels_list.append(mc_legend_label(lbl, tot, mc_only_total))
 
-    # Dirt and offbeam — fraction of grand total
+    # Dirt and offbeam — not part of the MC purity denominator: event counts only
     if has_dirt:
-        pct = f"{dirt_total / grand_total:.1%}" if grand_total > 0 else "0%"
         legend_handles.append(mpatches.Patch(facecolor=CAT_COLORS[9], edgecolor='none'))
-        legend_labels_list.append(f"{CAT_LABELS[9]} ({dirt_total:.1f}, {pct})")
+        legend_labels_list.append(f"{CAT_LABELS[9]} [{dirt_total:.1f}]")
     if has_ob:
-        pct = f"{ob_total / grand_total:.1%}" if grand_total > 0 else "0%"
         legend_handles.append(mpatches.Patch(facecolor=CAT_COLORS[8], edgecolor='none'))
-        legend_labels_list.append(f"{CAT_LABELS[8]} ({ob_total:.1f}, {pct})")
+        legend_labels_list.append(f"{CAT_LABELS[8]} [{ob_total:.1f}]")
 
     # Data
     if has_data:
         legend_handles.append(mlines.Line2D([], [], color='black', marker='o',
                                             linestyle='None', markersize=4))
-        legend_labels_list.append('On-beam data')
+        legend_labels_list.append(data_legend_label(n_data))
 
     # Syst
     if frac is not None:
@@ -1783,9 +1848,10 @@ def plot_handscan_binning(sel_topo, stage_col, var_name,
 
     # ── Info text ─────────────────────────────────────────────────────────
     header = [f'Data POT: {data_pot:.2e}', f'Total MC events: {grand_total:.0f}']
-    ax_main.text(info_x, 0.98, '\n'.join(header),
-                 transform=ax_main.transAxes, fontsize=DATAMC_TEXT_FS, color='gray',
-                 va='top', ha=info_ha, linespacing=1.15)
+    _hdr = ax_main.text(info_x, 0.98, '\n'.join(header),
+                        transform=ax_main.transAxes, fontsize=DATAMC_TEXT_FS, color='gray',
+                        va='top', ha=info_ha, linespacing=1.15)
+    add_internal_label(ax_main, below=_hdr)
 
     # ── Stats in ratio panel ──────────────────────────────────────────────
     if has_data:
@@ -1823,8 +1889,7 @@ def plot_handscan_binning(sel_topo, stage_col, var_name,
         ax_ratio.errorbar(centers, ratio, yerr=rerr, fmt='ko', ms=3, zorder=5)
         ax_ratio.axhline(1.0, color='gray', ls='--', lw=1)
         if frac is not None:
-            ax_ratio.fill_between(centers, 1 - frac, 1 + frac,
-                                  alpha=0.2, color='gray', step='mid')
+            ratio_band(ax_ratio, disp_edges, frac)
         ax_ratio.set_ylim(0, 2)
         ax_ratio.set_ylabel('Data/MC', fontsize=11)
     else:

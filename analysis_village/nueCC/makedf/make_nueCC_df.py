@@ -8,6 +8,8 @@ Public functions
 ----------------
 make_nuecc_evtdf(f)          — reco+truth particle df, FM+FV preselected  (MC)
 make_nuecc_evtdf_data(f)     — reco-only particle df, FM+FV preselected   (DATA)
+                               (no-FM test: REQUIRE_FLASH_MATCH = False → FV + e/γ ≥ 500 MeV,
+                               see the *_nofm.py configs)
 make_nuecc_truth_info_df(f)  — per-interaction truth+presel metadata (ALL interactions)
 make_nuecc_statsdf(f)        — alias for make_nuecc_truth_info_df
 make_nuecc_wgtdf(f)          — BNB + GENIE universe weights (preselected nus only)
@@ -135,8 +137,24 @@ except ImportError:
 BRANCH_TRUE            = "dlp_true"
 ELECTRON_THRESHOLD_MEV = 500.0     # signal: primary e+- KE >= this
 MUON_THRESHOLD_MEV     = 50.0
+PID_PHOTON             = 0
 PID_ELECTRON           = 1
 PID_MUON               = 2
+
+# ── Preselection mode ─────────────────────────────────────────────────────────
+# REQUIRE_FLASH_MATCH = True  (nominal): evt keeps interactions passing FM AND reco FV.
+# REQUIRE_FLASH_MATCH = False (no-FM test, e.g. while opt0finder is being fixed): evt keeps
+#   reco-FV interactions; passed_fm is still computed and stored (truth_info, flash tables), it
+#   just no longer gates the preselection. Set it from a config BEFORE the makers run, e.g.
+#   makedf/nueCC_mc_nofm.py:  import make_nueCC_df; make_nueCC_df.REQUIRE_FLASH_MATCH = False
+# Without FM, nearly every cosmic interaction in the FV would be written (~10x the nominal evt
+# size). NOFM_EM_PRESEL additionally requires >= 1 reco photon/electron (any primary flag) with
+# KE >= ELECTRON_THRESHOLD_MEV: a superset of both the single-electron topology (primary e,
+# KE > 500 MeV) and the photon sideband (leading e/γ shower, KE >= 500 MeV), so no selected or
+# sideband interaction is lost. truth_info stays complete (ALL interactions, with passed_fv_reco),
+# so the FV row of the cut flow can still be counted from it.
+REQUIRE_FLASH_MATCH = True
+NOFM_EM_PRESEL      = True
 
 # ── Columns dropped from evt (not used by the analysis; saves space) ─────────
 #    Only the reco/true copies of these fields go; branches.py stays unchanged
@@ -558,6 +576,28 @@ def _apply_presel(spine_df, flash_times_s=None, inter=None):
     return passed_fm, passed_fv_reco, idx, il
 
 
+def _has_em_shower(spine_df, idx, il):
+    """Interaction-level bool: >= 1 reco photon/electron (any primary flag) with
+    KE >= ELECTRON_THRESHOLD_MEV. True everywhere (with a warning) if the columns are missing."""
+    pid_col = _safe(_find_col_ends, spine_df, "particles", "pid", branch_must_not_contain=BRANCH_TRUE)
+    ke_col  = _safe(_find_col_ends, spine_df, "particles", "ke",  branch_must_not_contain=BRANCH_TRUE)
+    if pid_col is None or ke_col is None:
+        warnings.warn("_has_em_shower: reco particle pid/ke not found, e/γ preselection skipped")
+        return pd.Series(True, index=idx)
+    m = spine_df[pid_col].isin([PID_PHOTON, PID_ELECTRON]) & (spine_df[ke_col] >= ELECTRON_THRESHOLD_MEV)
+    return m.groupby(level=il).any().reindex(idx, fill_value=False).astype(bool)
+
+
+def _passed_presel(spine_df, passed_fm, passed_fv_reco, idx, il):
+    """Interactions written to evt (see REQUIRE_FLASH_MATCH / NOFM_EM_PRESEL)."""
+    if REQUIRE_FLASH_MATCH:
+        return passed_fm & passed_fv_reco
+    out = passed_fv_reco
+    if NOFM_EM_PRESEL:
+        out = out & _has_em_shower(spine_df, idx, il)
+    return out
+
+
 # ── Flash-match table (all interactions, before FM / FV) ──────────────────────
 
 def _ragged_first(rec, branches, idx, how="first"):
@@ -794,7 +834,7 @@ def _build_truth_info(spine_df, genie, flash_times_s=None):
         return pd.DataFrame()
 
     passed_fm, passed_fv_reco, _, _ = _apply_presel(spine_df, flash_times_s, inter=inter)
-    passed_presel = passed_fm & passed_fv_reco
+    passed_presel = _passed_presel(spine_df, passed_fm, passed_fv_reco, idx, il)
 
     # ── Link each reco interaction to its GENIE neutrino (entry, nu_id) ───────
     nu_id = inter[nu_col].fillna(-1).astype(np.int32)
@@ -820,7 +860,8 @@ def _build_truth_info(spine_df, genie, flash_times_s=None):
     #  denominator)
     sig_rows = pd.DataFrame({
         "_entry": idx.get_level_values(0), "_nu": nu_id.values,
-        "rank":  2 * passed_presel.values + passed_fm.values,
+        "rank":  2 * passed_presel.values
+                 + (passed_fm if REQUIRE_FLASH_MATCH else passed_fv_reco).values,
     }, index=idx)[(cat == 0).values]
     rep = (sig_rows.sort_values("rank", ascending=False, kind="stable")
            .groupby(["_entry", "_nu"]).head(1).index)
@@ -1012,10 +1053,11 @@ def make_nuecc_evtdf_data(f):
     _data_presel_cache.clear()
     _data_presel_cache[str(f)] = (passed_fm, passed_fv_reco)
 
-    presel_idx = idx[passed_fm & passed_fv_reco]
+    presel_idx = idx[_passed_presel(spine_df, passed_fm, passed_fv_reco, idx, il)]
     n_total  = len(idx)
     n_presel = len(presel_idx)
-    print(f"  data evtdf: {n_presel} / {n_total} interactions pass FM+FV presel")
+    _mode = "FM+FV" if REQUIRE_FLASH_MATCH else ("FV+e/γ (no FM)" if NOFM_EM_PRESEL else "FV (no FM)")
+    print(f"  data evtdf: {n_presel} / {n_total} interactions pass {_mode} presel")
 
     spine_df = spine_df[spine_df.index.droplevel(-1).isin(presel_idx)]
     return _drop_unused_fields(spine_df)
