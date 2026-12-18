@@ -39,9 +39,9 @@ from tqdm import tqdm
 
 
 # ── ACTIVE ────────────────────────────────────────────────────────────────
-INPUT_PATTERN = "/pnfs/sbnd/scratch/users/castalyf/cafpyana_out/dfs/2026_11_09_193517__mc1e20_nueCC/mc*.df"
-OUTPUT_FILE   = "/exp/sbnd/data/users/castalyf/nue_sel/production_files/gen1_v2611/mc1e20_nueCC.df"
-JOB_LIST      = "/exp/sbnd/data/users/castalyf/nue_sel/production_files/gen1/nueCC_joblist_v3.txt"
+INPUT_PATTERN = "/pnfs/sbnd/scratch/users/castalyf/cafpyana_out/dfs/2026_12_02_184809__mc1e20_lowE_nofm_syst/mc*.df"
+OUTPUT_FILE   = "/exp/sbnd/data/users/castalyf/nue_sel/production_files/gen1_nofm/mc1e20_lowE_nofm_syst.df"
+JOB_LIST      = "/exp/sbnd/data/users/castalyf/nue_sel/production_files/gen1/lowE_joblist_v3.txt"
 
 XROOTD_REDIRECTOR = "root://fndca1.fnal.gov:1094/"
 WRITE_BATCH = 50

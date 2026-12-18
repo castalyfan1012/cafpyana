@@ -1,0 +1,143 @@
+========================================================================================
+ DetVar dfs for the nueCC detector systematics: copy-paste commands
+ (analysis_village/nueCC/detvar/RUN_DETVAR_DFS.txt)
+========================================================================================
+
+----------------------------------------------------------------------------------------
+ HOW THIS DIFFERS FROM THE USUAL WORKFLOW (MC / weights / data)
+----------------------------------------------------------------------------------------
+ * Config        : makedf/nueCC_detvar_mc.py for every DetVar sample (= nueCC_mc.py
+                   without the flash table: evt, truth_info, hdr, pot).
+                   NOT nueCC_detvar.py: that one is data mode, for the WireMod samples,
+                   which are left out for now.
+ * File lists    : already made (detvar/make_detvar_filelists.py, on the gpvm) in
+                   .../production_files/detvar/filelists/detvar_<key>.txt
+ * Samples       : 9 of them: cv dent sce0x sce2x p5_gain m5_gain charge_scale smear15 mattmod_yz
+                   (newcv / newdent = cross-check only; wiremod_* = not usable yet; skipped)
+ * Grid size     : 100 files per job, as for the nominal MC (-ngrid = nfiles / 100):
+                   cv, dent ~190 jobs each; the other 7 ~3600-3750 jobs each (~26k in total)
+ * Merging       : NO make_shared_filelist.sh step. That step aligns an evtdf with a separate
+                   weights df; DetVar has no weights df. The job list is just 0..ngrid-1, made
+                   on EAF at submission (failed jobs are skipped by merge_v2.py, and the POT
+                   comes only from the merged jobs, so the normalization stays right).
+                   merge_v2.py is run with command-line options, so you don't edit the script.
+ * Disk          : one sample at a time: merge (~10 GB) -> selection table (~20 MB) -> delete
+                   the merged df. Nothing large is kept.
+ * Everything runs on EAF. No gpvm / build machine needed from here on.
+ * After the dfs: detvar/make_detvar_selection.py -> detvar/build_detsys_covariances.py ->
+   nue_syst.ipynb (section 2.10 picks it up) -> nue_xsec.ipynb
+
+
+----------------------------------------------------------------------------------------
+ 0) EVERYDAY SET-UP (EAF)
+----------------------------------------------------------------------------------------
+cd ~/cafpyana
+source setup.sh
+htgettoken -a htvaultprod.fnal.gov -i sbnd
+
+# grid jobs run the COMMITTED code (git archive HEAD): commit first if anything changed
+git status --short analysis_village/nueCC/makedf analysis_village/nueCC/detvar
+# if anything is listed:
+#   git add analysis_village/nueCC/makedf analysis_village/nueCC/detvar
+#   git commit -m "detvar df config"
+#   git push            (optional)
+
+
+----------------------------------------------------------------------------------------
+ 1) (OPTIONAL) LOCAL TEST: 2 files, about a minute
+----------------------------------------------------------------------------------------
+P=/exp/sbnd/data/users/castalyf/nue_sel/production_files/detvar
+mkdir -p $P/test
+python3 run_df_maker.py -c analysis_village/nueCC/makedf/nueCC_detvar_mc.py \
+    -l $P/filelists/detvar_sce0x.txt -o $P/test/detvar_sce0x_test -nfile 2
+python3 -c "import pandas as pd; s=pd.HDFStore('$P/test/detvar_sce0x_test.df','r'); print(s.keys()); s.close()"
+#  expect evt_0, truth_info_0, hdr_0, pot_0 (and histpotdf / histgenevtdf)
+rm -r $P/test
+
+
+----------------------------------------------------------------------------------------
+ 2) SUBMIT TO THE GRID (one submission per sample)
+----------------------------------------------------------------------------------------
+cd ~/cafpyana
+P=/exp/sbnd/data/users/castalyf/nue_sel/production_files/detvar
+mkdir -p $P/joblists
+for k in cv dent sce0x sce2x p5_gain m5_gain charge_scale smear15 mattmod_yz; do
+  n=$(wc -l < $P/filelists/detvar_$k.txt); ng=$(( (n + 99) / 100 ))
+  seq 0 $((ng - 1)) > $P/joblists/detvar_$k.txt
+  echo "== $k : $n files -> $ng jobs"
+  python3 run_df_maker.py -c analysis_village/nueCC/makedf/nueCC_detvar_mc.py \
+      -l $P/filelists/detvar_$k.txt -o detvar_$k -ngrid $ng
+done
+# (-o = name only: the outputs go to /pnfs/sbnd/scratch/users/castalyf/cafpyana_out/dfs/<timestamp>__detvar_<k>/)
+
+# watch the jobs
+jobsub_q -G sbnd --user castalyf | tail -3
+
+
+----------------------------------------------------------------------------------------
+ 3) WHEN THE JOBS ARE DONE: FIND THE OUTPUT FOLDERS
+----------------------------------------------------------------------------------------
+xrdfs root://fndca1.fnal.gov:1094 ls /pnfs/fnal.gov/usr/sbnd/scratch/users/castalyf/cafpyana_out/dfs | grep detvar_
+# note the folder name of each sample, e.g. 2026_12_18_120102__detvar_cv
+# (merge soon: /pnfs scratch is cleaned up after a while)
+
+
+----------------------------------------------------------------------------------------
+ 4) MERGE -> SELECT -> DELETE, ONE SAMPLE AT A TIME (EAF)
+----------------------------------------------------------------------------------------
+cd ~/cafpyana && source setup.sh
+P=/exp/sbnd/data/users/castalyf/nue_sel/production_files/detvar
+D=/pnfs/sbnd/scratch/users/castalyf/cafpyana_out/dfs
+
+# --- set these two for each sample ---------------------------------
+k=cv
+TS=2026_12_18_XXXXXX__detvar_cv          # folder name from step 3
+# ------------------------------------------------------------------
+mkdir -p $P/detvar_dfs/$k
+python3 analysis_village/nueCC/makedf/merge_v2.py \
+    --input "$D/$TS/detvar_${k}_*.df" \
+    --output $P/detvar_dfs/$k/detvar_$k.df \
+    --job-list $P/joblists/detvar_$k.txt
+(cd analysis_village/nueCC && python3 detvar/make_detvar_selection.py --key $k)
+#  check the printout: "[<k>] POT ...  selected ... (signal ... of ... true)"
+rm $P/detvar_dfs/$k/detvar_$k.df        # the selection table in $P/detvar_sel/ keeps everything needed
+
+# repeat the block for: dent sce0x sce2x p5_gain m5_gain charge_scale smear15 mattmod_yz
+#
+# (optional, to do all samples in one go once every job is finished:
+#  fill in the TS of each sample below, then paste the loop)
+declare -A TSS=( [cv]=  [dent]=  [sce0x]=  [sce2x]=  [p5_gain]=  [m5_gain]=  [charge_scale]=  [smear15]=  [mattmod_yz]= )
+for k in "${!TSS[@]}"; do
+  [ -z "${TSS[$k]}" ] && { echo "skip $k (no TS)"; continue; }
+  mkdir -p $P/detvar_dfs/$k
+  python3 analysis_village/nueCC/makedf/merge_v2.py --input "$D/${TSS[$k]}/detvar_${k}_*.df" \
+      --output $P/detvar_dfs/$k/detvar_$k.df --job-list $P/joblists/detvar_$k.txt \
+  && (cd analysis_village/nueCC && python3 detvar/make_detvar_selection.py --key $k) \
+  && rm $P/detvar_dfs/$k/detvar_$k.df
+done
+
+
+----------------------------------------------------------------------------------------
+ 5) SHIFTS -> NOTEBOOKS
+----------------------------------------------------------------------------------------
+cd ~/cafpyana/analysis_village/nueCC
+ls /exp/sbnd/data/users/castalyf/nue_sel/production_files/detvar/detvar_sel/     # 9 x <k>_sel.pkl + <k>_meta.json
+python3 detvar/build_detsys_covariances.py
+#  -> saved_syst/detsys_shifts.npz (+ .json), plots in plots_syst/detsys/
+#  the printout lists each shift with its significance; the technote total is 4.4 %
+
+# then: nue_syst.ipynb (File -> Reload Notebook from Disk first; run all) -> nue_xsec.ipynb
+
+
+----------------------------------------------------------------------------------------
+ TROUBLESHOOTING
+----------------------------------------------------------------------------------------
+ * "GLIBC_2.34 not found" on a gpvm / build machine: you are inside the SL7 container
+   (prompt "SL7>"). Exit it; source setup.sh works the same as on EAF.
+ * Grid jobs held for memory / time: raise GRID_PARAMS in makedf/nueCC_detvar_mc.py, commit,
+   and resubmit only that sample.
+ * make_detvar_selection.py "interactions not in truth_info": the merged sub-keys are not
+   paired (evt_k vs truth_info_k). Send the message to Claude.
+ * After ANY change to the cuts: rerun step 4 (selection only; reuse the merged dfs if
+   they are still there, otherwise re-merge) and step 5.
+   make_detvar_selection.py skips tables that are already up to date.
