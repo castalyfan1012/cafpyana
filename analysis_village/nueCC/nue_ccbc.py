@@ -25,7 +25,8 @@ import os
 import numpy as np
 import matplotlib.pyplot as plt
 
-JOINT_FILE = 'sideband_joint_cov.npz'
+JOINT_FILE = 'sideband_joint_cov.npz'           # event-rate signal (nue_unblinding bands / CCBC)
+JOINT_FILE_XSEC = 'sideband_joint_cov_xsec.npz' # xsec-mode signal (GENIE / extra xsec: S_u = R_u·φ_CV) → nue_xsec
 BLOCK_ORDER = ('sig_sr', 'bkg_sr', 'sideband')
 FAMILY_LABEL = {'genie': 'GENIE', 'flux': 'Flux', 'g4': 'Geant4', 'detsys': 'DetVar',
                 'mcstat': 'MC stat.', 'pot': 'POT', 'ntargets': r'$N_\mathrm{targets}$',
@@ -73,7 +74,7 @@ def _assemble(sr, cc, sc=None, bc=None):
 
 def build_joint_covs(vn, cov_src, cv, dirt_cv, sb_cv, univ, lowE_univ, sb_univ, lowE_sb_univ,
                      flat_frac, cosmic_norm_frac, sr_cosmic_mc, sb_cosmic_mc, sb_offbeam_raw,
-                     offbeam_scale_6e20):
+                     offbeam_scale_6e20, sig_key='sig'):
     """Joint covariance [φ_S, B_S, n_C] for every source of cov_src (= cov_results[vn], the
     signal-region sources that enter the total; cross-check sets are not in it).
 
@@ -85,6 +86,9 @@ def build_joint_covs(vn, cov_src, cv, dirt_cv, sb_cv, univ, lowE_univ, sb_univ, 
     flat_frac     : {'pot': 0.02, 'ntargets': 0.01} (normalization of all MC, fully correlated)
     cosmic_norm_frac, sr_cosmic_mc, sb_cosmic_mc : CORSIKA normalization on MC truth_cat 7
     sb_offbeam_raw: raw off-beam counts in the sideband (Poisson stat., uncorrelated with the SR)
+    sig_key       : 'sig' (event rate) or 'sig_xsec' (cross-section mode: the signal universes of the
+                    GENIE / extra-xsec sources are S_u = R_u·φ_CV; sources without it keep 'sig').
+                    With 'sig_xsec' pass cov_src = COV_XSEC[vn] so the signal-region blocks agree.
     Returns ({src: 3n×3n}, notes)."""
     n = len(cv['sig_cv'])
     z = np.zeros(n)
@@ -107,7 +111,7 @@ def build_joint_covs(vn, cov_src, cv, dirt_cv, sb_cv, univ, lowE_univ, sb_univ, 
             out[src] = _assemble(sr, np.diag(sb_offbeam_raw * offbeam_scale_6e20 ** 2))
         elif src in univ.get(vn, {}):                        # main-MC universes
             u, s = univ[vn][src], sb_univ[vn][src]
-            X = np.hstack([u['sig'], u['bkg'], s['sig'] + s['bkg']])
+            X = np.hstack([u.get(sig_key, u['sig']), u['bkg'], s['sig'] + s['bkg']])
             out[src] = univ_cov(X, np.r_[cv['sig_cv'], cv['bkg_cv'], sb_cv['mc']])
         elif src in lowE_univ.get(vn, {}):                   # dirt universes: background only
             u, s = lowE_univ[vn][src], lowE_sb_univ[vn][src]
@@ -194,10 +198,11 @@ class Joint:
         return sum((self.cov[f] for f in fams), np.zeros((3 * self.n, 3 * self.n)))
 
 
-def load_joint(syst_dir, var, bins=None):
+def load_joint(syst_dir, var, bins=None, fname=JOINT_FILE):
     """Joint covariance of `var`, or None (with a message) when nue_syst.ipynb §2.12 has not run.
-    bins: the binning in use; a file written with other bins raises."""
-    path = os.path.join(syst_dir, var, JOINT_FILE)
+    bins: the binning in use; a file written with other bins raises.
+    fname: JOINT_FILE (event rate) or JOINT_FILE_XSEC (xsec-mode signal, for the unfolding)."""
+    path = os.path.join(syst_dir, var, fname)
     if not os.path.exists(path):
         print(f'[{var}] {path} missing — run nue_syst.ipynb (§2.12) once')
         return None
@@ -254,6 +259,36 @@ def norm_unc(V, cv):
     return np.sqrt(max(np.sum(V), 0.0)) / t if t > 0 else np.nan
 
 
+def unfolding_inputs(J, sb_data=None, stat_mode='cnp'):
+    """CCBC for the unfolding (technote Eq. 58): d = D_S − B_S^constr.
+
+    J       : Joint at the exposure of the measurement (J.at(pot)), xsec-mode file (JOINT_FILE_XSEC).
+    sb_data : sideband data D_C at that exposure; None → Asimov (D_C = n_C, B_S^constr = B_S^CV).
+
+    The measured d = D_S − B_S − K(D_C − n_C), K = V_BC Ṽ_CC⁻¹ (Ṽ_CC = V_CC + V_DC, all families), varies
+    with the model as δd = δφ_S + δB_S − K δn_C ≡ A δx (A = [I, I, −K] on x = [φ_S, B_S, n_C]), so
+        V_d = Σ_f A V_f Aᵀ + K V_DC Kᵀ  (+ diag D_S, the signal-region data statistics)
+    which is exactly Eq. 28 (V_mm^constr) — split additively per family with the common gain K.
+    K V_DC Kᵀ is the sideband data statistics carried into the signal region.
+
+    Returns dict: bkg_pre, bkg_post, K, V_fam_post {f: n×n}, V_fam_pre {f: n×n} (A₀ = [I, I, 0]),
+    V_sbstat (n×n), sb_pred, sb_data, sb_stat."""
+    n = J.n
+    sb = J.sb
+    d_c = sb.copy() if sb_data is None else np.asarray(sb_data, float)
+    st = data_stat(d_c, sb, stat_mode)
+    V = J.V()
+    s, b, c = slice(0, n), slice(n, 2 * n), slice(2 * n, 3 * n)
+    Vt_inv = np.linalg.pinv(V[c, c] + np.diag(st), hermitian=True)
+    K = V[b, c] @ Vt_inv
+    A = np.hstack([np.eye(n), np.eye(n), -K])
+    A0 = np.hstack([np.eye(n), np.eye(n), np.zeros((n, n))])
+    post = {f: A @ M @ A.T for f, M in J.cov.items()}
+    pre = {f: A0 @ M @ A0.T for f, M in J.cov.items()}
+    return dict(bkg_pre=J.bkg, bkg_post=J.bkg + K @ (d_c - sb), K=K, V_fam_post=post, V_fam_pre=pre,
+                V_sbstat=K @ np.diag(st) @ K.T, sb_pred=sb, sb_data=d_c, sb_stat=st)
+
+
 def asimov(J, families, mcstat_family='mcstat', stat_mode='cnp'):
     """CCBC with Asimov sideband data (D_C = n_C): only the covariances change.
     families: model families entering V (MC statistics is always added: it is the floor)."""
@@ -266,7 +301,9 @@ def asimov(J, families, mcstat_family='mcstat', stat_mode='cnp'):
 # 4.  Plots (technote Figs 26–32)
 # ══════════════════════════════════════════════════════════════════════════════
 def plot_bc_matrices(J, var_short, title=''):
-    """Fig. 26 / 27: fractional covariance and correlation between B_S and n_C (all families)."""
+    """Fig. 26 / 27: fractional covariance and correlation between B_S and n_C (all families).
+    Drawn like the technote (ROOT TH2 convention): bin 0 at the bottom-left, so the diagonal runs
+    bottom-left → top-right, and both axes read B_S bins then n_C bins."""
     n = J.n
     V = J.V()[n:, n:]
     cv = np.r_[J.bkg, J.sb]
@@ -279,7 +316,7 @@ def plot_bc_matrices(J, var_short, title=''):
     tl = [str(i) for i in range(n)] * 2
     for ax, M, cmap, lab, lim in [(axes[0], F, 'viridis', 'Fractional covariance', (np.nanmin(F), np.nanmax(F))),
                                   (axes[1], R, 'RdBu_r', 'Correlation', (-1, 1))]:
-        im = ax.imshow(M, origin='upper', cmap=cmap, vmin=lim[0], vmax=lim[1])
+        im = ax.imshow(M, origin='lower', cmap=cmap, vmin=lim[0], vmax=lim[1])
         for i in range(2 * n):
             for k in range(2 * n):
                 if np.isfinite(M[i, k]):
@@ -291,7 +328,7 @@ def plot_bc_matrices(J, var_short, title=''):
         ax.set_xticks(ticks); ax.set_xticklabels(tl, fontsize=8)
         ax.set_yticks(ticks); ax.set_yticklabels(tl, fontsize=8)
         ax.set_xlabel(f'$B_S$ {var_short} bins' + ' ' * 18 + f'$n_C$ {var_short} bins', fontsize=10)
-        ax.set_ylabel(f'$n_C$ {var_short} bins' + ' ' * 12 + f'$B_S$ {var_short} bins', fontsize=10)
+        ax.set_ylabel(f'$B_S$ {var_short} bins' + ' ' * 12 + f'$n_C$ {var_short} bins', fontsize=10)
         fig.colorbar(im, ax=ax, fraction=0.046, pad=0.03).set_label(lab)
     if title:
         fig.suptitle(title, fontsize=12)
@@ -397,7 +434,7 @@ def _pval(chi2, ndf):
 
 
 def plot_constrained_datamc(r, data, edges, tick_labels, xlabel, data_pot, title='', stat_mode='cnp',
-                            sig_label=r'CC$\nu_e$ signal', show_pre=True):
+                            sig_label=r'Signal $\nu_e$ CC', show_pre=True):
     """Fig. 32: signal-region data vs the CCBC-constrained prediction (background constrained,
     signal unchanged). Band: sqrt(diag V_mm^constr). χ² uses V_mm^constr + data stat."""
     sig, bkg, m = r['sig'], r['bkg_post'], r['m_post']

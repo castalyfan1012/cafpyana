@@ -1,187 +1,59 @@
-# nueCC Detector Systematics
+# Detector systematics from the SBND DetVar samples
 
-## Current status (August 2026)
+Samples: medulla `selection/toml/common/osc.toml` (J. Mueller, SBN 2027 oscillation selection), SBND Gen1,
+production v10_06_00_09. The catalog and the variation pairing are in `detvar_samples.py`.
+Method: unisim, as in the L. Tung nueCC technote (§3.4, Eq. 8).
 
-**Placeholder in use.** Official Gen1 wiremod samples are pending.
-The test files (`sbnd_wiremod_x_thetaxw`, `sbnd_wiremod_y_z`) used a
-Gen2-like SPINE config — incompatible with the Gen1 nominal MC. Do not use
-them.
+| key | what it is | SPINE | used as |
+|---|---|---|---|
+| `cv` | DetVar central value | v0.10.9 | CV of `dent` |
+| `dent` | data-driven E-field / drift non-uniformity map | v0.10.9 | **dent** = dent / cv − 1 |
+| `newcv`, `newdent` | second DENT production ("SystVar2 lite") | v0.10.9 | cross-check only (same effect as `dent`, not added) |
+| `sce0x`, `sce2x` | space charge off / doubled | v0.17.1 | **sce** = half the 2x − 0x difference |
+| `p5_gain`, `m5_gain` | electronics gain ±5 % | v0.17.1 | **gain** = half the +5 − −5 difference |
+| `charge_scale` | charge-scale calibration shift | v0.17.1 | **charge_scale** vs the v0.17.1 pseudo-CV |
+| `smear15` | 15 % extra charge smearing | v0.17.1 | **smear15** vs the v0.17.1 pseudo-CV |
+| `mattmod_yz` | MattMod transparency modifier (y–z) | v0.17.1 | **mattmod_yz** vs the v0.17.1 pseudo-CV |
+| `wiremod_xthetaxw`, `wiremod_yz` | WireMod | v0.17.1, **data mode** | not usable yet (no truth, no matched CV) |
 
-Det-sys uncertainty is currently a **5% flat placeholder** applied to all
-analysis bins, conservative relative to Pandora wiremod results (~2-3%).
+**Pseudo-CV.** The catalog has no CV reconstructed with SPINE v0.17.1. Comparing a v0.17.1 sample with the v0.10.9 CV
+would count the software change as a detector effect. The script prints this difference as a diagnostic.
+Instead, the one-sided v0.17.1 samples are compared with the mean of the ±5 % gain samples, which equals the unmodified
+reconstruction to second order. Replace it with a real v0.17.1 CV when one exists (`CV17` in `detvar_samples.py`).
 
----
+**Not covered, compared with the technote:**
+- Recombination (alpha, beta90, R).
+- The calorimetric energy correction (calo_Ecorr 3.8 %), which is Pandora-specific.
+- PMT gain, noise and efficiency.
+- WireMod.
 
-## File layout
-
-```
-analysis_village/nueCC/
-├── detvar/
-│   ├── build_detsys_covariances.py   ← main script (run after Gen1 files arrive)
-│   ├── filelists/
-│   │   ├── detvar_wiremodxtheta.txt  ← update paths when Gen1 files arrive
-│   │   └── detvar_wiremodyz.txt
-│   └── README.md
-
-nue_sel/production_files/detvar/
-├── make_detvar_filelist.sh           ← generate xrootd filelists from /pnfs/
-├── filelists/                        ← xrootd file lists
-└── detvar_dfs/                       ← output of run_df_maker.py (populated in Step 2)
-```
-
----
-
-## Full workflow (run when Gen1 samples arrive)
-
-### Step 0 — Get Gen1 file paths from Jacob
-
-Ask Jacob Zettle for `/pnfs/` paths of official Gen1 wiremod det-var CAFs.
-Update `filelists/detvar_wiremodxtheta.txt` and `detvar_wiremodyz.txt` with
-the correct paths (one xrootd URL per line):
-
-```
-root://fndcadoor.fnal.gov:1094//pnfs/sbnd/persistent/.../<file>.flat.caf.root
-```
-
-Or generate from a `/pnfs/` directory on a GPVM with xrootd access:
+## Run (from `~/cafpyana`)
 
 ```bash
-bash make_detvar_filelist.sh /pnfs/sbnd/persistent/.../wiremodxtheta/ \
-    > filelists/detvar_wiremodxtheta.txt
+# 0) token for xrootd (EAF / gpvm)
+htgettoken -a htvaultprod.fnal.gov -i sbnd
+
+# 1) file lists: on an sbndgpvm (/pnfs mounted)
+python3 analysis_village/nueCC/detvar/make_detvar_filelists.py
+
+# 2) dfs: one per sample (MC mode; ~1-3 GB each, deleted after step 3)
+P=/exp/sbnd/data/users/castalyf/nue_sel/production_files/detvar
+for k in cv dent sce0x sce2x p5_gain m5_gain charge_scale smear15 mattmod_yz newcv newdent; do
+  mkdir -p $P/detvar_dfs/$k
+  python3 run_df_maker.py -c analysis_village/nueCC/makedf/nueCC_detvar_mc.py \
+      -l $P/filelists/detvar_$k.txt -o $P/detvar_dfs/$k/detvar_$k
+done
+
+# 3) selection tables (~20 MB each, one sub-key in memory at a time, peak ~8 GB)
+cd analysis_village/nueCC
+python3 detvar/make_detvar_selection.py --all
+#    then the big dfs can go:  rm -r $P/detvar_dfs/<k>   (the tables keep everything needed)
+
+# 4) shifts + plots → saved_syst/detsys_shifts.npz, plots_syst/detsys/
+python3 detvar/build_detsys_covariances.py
+
+# 5) notebooks: nue_syst (§2.10 picks the shifts up) → nue_xsec
 ```
 
----
-
-### Step 1 — Process det-var CAFs through run_df_maker.py
-
-Run on EAF (or submit to grid for large samples). Uses `make_nuecc_evtdf_data`
-since det-var CAFs may not have truth branches.
-
-```bash
-cd ~/cafpyana
-
-# Test locally with 1 file
-python3 run_df_maker.py \
-    -c analysis_village/nueCC/makedf/nueCC_detvar.py \
-    -l nue_sel/production_files/detvar/filelists/detvar_wiremodxtheta.txt \
-    -o nue_sel/production_files/detvar/detvar_dfs/wiremodxtheta/detvar_wiremodxtheta \
-    -nfile 1
-
-# Repeat for wiremodyz
-python3 run_df_maker.py \
-    -c analysis_village/nueCC/makedf/nueCC_detvar.py \
-    -l nue_sel/production_files/detvar/filelists/detvar_wiremodyz.txt \
-    -o nue_sel/production_files/detvar/detvar_dfs/wiremodyz/detvar_wiremodyz \
-    -nfile 1
-```
-
-The config `makedf/nueCC_detvar.py`:
-```python
-from make_nueCC_df import make_nuecc_evtdf_data
-from makedf.makedf import make_hdrdf, make_potdf_bnb
-DFS   = [make_nuecc_evtdf_data, make_hdrdf, make_potdf_bnb]
-NAMES = ["evt", "hdr", "pot"]
-```
-
-If the Gen1 det-var files have truth branches (MC mode), use `nueCC_mc.py`
-instead — this enables truth matching and gives more reliable selection.
-
----
-
-### Step 2 — Sanity check the .df files
-
-```bash
-cd ~/cafpyana/analysis_village/nueCC/detvar
-
-python3 build_detsys_covariances.py --check-detvar wiremodxtheta
-python3 build_detsys_covariances.py --check-detvar wiremodyz
-```
-
-**Expected output (Gen1, compatible with nominal):**
-
-| Quantity | Nominal | Det-var (expected) |
-|----------|---------|-------------------|
-| Primary electron rate | ~4.7% | ~4-5% (±few %) |
-| KE median of primary e | ~84 MeV | ~80-90 MeV |
-| Final selected events | ~5,700 | ~5,000-6,500 |
-
-If you see rates ~0.7% and KE median ~400 MeV, the files are the wrong SPINE
-config — do not proceed.
-
----
-
-### Step 3 — Build covariance matrices
-
-```bash
-python3 build_detsys_covariances.py
-```
-
-Outputs to `saved_syst/{reco_ke,reco_costheta}/detsys_cov_matrices.npz`.
-Fractional shifts should be a few percent per bin, not tens of percent.
-
----
-
-### Step 4 — Enable in notebook
-
-In `nue_syst_v2.ipynb` Cell 8.1, change:
-
-```python
-DETSYS_METHOD = "placeholder"   # ← currently
-```
-to:
-```python
-DETSYS_METHOD = "npz"           # ← after Step 3 gives sensible results
-```
-
----
-
-## Notebook Cell 8.1 (copy into nue_syst_v2.ipynb after Cell 8)
-
-```python
-# ── Cell 8.1 — Detector systematics ─────────────────────────────────────────
-# DETSYS_METHOD = "npz"         # use when Gen1 det-var NPZ files are ready
-DETSYS_METHOD = "placeholder"   # 5% flat placeholder — pending Gen1 samples
-DETSYS_PLACEHOLDER_FRAC = 0.05
-
-print('=== Detector systematics ===')
-print(f'  Method: {DETSYS_METHOD}')
-
-if DETSYS_METHOD == "npz":
-    for vcfg in VAR_CFGS:
-        path = f'{SYST_DIR}/{vcfg.name}/detsys_cov_matrices.npz'
-        if not os.path.exists(path):
-            print(f'  [{vcfg.name}] NPZ not found: {path}'); continue
-        d  = np.load(path)
-        nb = len(vcfg.bins) - 1
-        if d['cov_ms_ms'].shape != (nb, nb):
-            print(f'  [{vcfg.name}] shape mismatch — skipping'); continue
-        cov_results[vcfg.name]['detsys'] = {k: d[k] for k in
-            ['cov_ms_ms', 'cov_bs_bs', 'cov_ms_bs', 'cov_bs_ms']}
-        print(f'  [{vcfg.name}] loaded ({nb} bins, '
-              f'variations: {list(d["variations"])})')
-
-elif DETSYS_METHOD == "placeholder":
-    warnings.warn(
-        f"Det-sys uses {DETSYS_PLACEHOLDER_FRAC*100:.0f}% flat placeholder. "
-        "Pending Gen1 SPINE wiremod samples.", UserWarning)
-    for vcfg in VAR_CFGS:
-        cv = cv_results[vcfg.name]
-        ds = DETSYS_PLACEHOLDER_FRAC * cv['sig_cv']
-        db = DETSYS_PLACEHOLDER_FRAC * cv['bkg_cv']
-        cov_results[vcfg.name]['detsys'] = {
-            'cov_ms_ms': np.outer(ds, ds), 'cov_bs_bs': np.outer(db, db),
-            'cov_ms_bs': np.outer(ds, db), 'cov_bs_ms': np.outer(db, ds),
-        }
-        print(f'  [{vcfg.name}] placeholder {DETSYS_PLACEHOLDER_FRAC*100:.0f}% flat')
-
-SRC_LABEL['detsys'] = 'Detector' + (' (placeholder)' if DETSYS_METHOD == 'placeholder' else '')
-COLORS['detsys']    = '#8B0000'
-
-print('\nTotal covariance (updated):')
-for vcfg in VAR_CFGS:
-    cv = cv_results[vcfg.name]
-    ts = sum(_mat(cov_results[vcfg.name][s]['cov_ms_ms'])
-             for s in cov_results[vcfg.name])
-    tf = np.sqrt(np.diag(ts).sum()) / cv['sig_cv'].sum() if cv['sig_cv'].sum() > 0 else 0
-    print(f'  {vcfg.name}: total signal frac unc = {tf*100:.2f}%')
-```
+Rerun steps 3–5 after any cut change. `make_detvar_selection.py` skips up-to-date tables, and
+`build_detsys_covariances.py` / `nue_syst` refuse tables made with other cuts.

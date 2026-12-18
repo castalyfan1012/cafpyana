@@ -18,14 +18,19 @@ import nue_xsec_helpers as xh
 # ══════════════════════════════════════════════════════════════════════════════
 # Paths
 # ══════════════════════════════════════════════════════════════════════════════
-# No-FM test (nue_selection.APPLY_FLASH_MATCH = False): every input df, output dir and plot dir
-# below gets the suffix RUN_TAG = '_nofm', so the nominal results are never overwritten.
+# No-FM test (nue_selection.FM = 0): inputs are read from PROD_NOFM, and every input df, output dir
+# and plot dir below gets the suffix RUN_TAG = '_nofm', so the nominal results are never overwritten.
+# nue_selection / nue_xsec / nue_analysis notebooks take their paths from here as well.
 RUN_TAG = nue_sel.RUN_TAG
+_FILES_ROOT = f'./files{RUN_TAG}'      # no-FM test: every output df / syst / cov / csv dir under ./files_nofm/
 def _tag(path):
-    """'x/mc.df' → 'x/mc_nofm.df', './dir' → './dir_nofm' (no change in the nominal run)."""
+    """No-FM test: output dir './dir' → './files_nofm/dir'; file 'x/mc.df' → 'x/mc_nofm.df'.
+    No change in the nominal run."""
     if not RUN_TAG or path is None:
         return path
     root, ext = os.path.splitext(path)
+    if not ext:                                         # a directory
+        return f'{_FILES_ROOT}/{os.path.basename(os.path.normpath(path))}'
     return f'{root}{RUN_TAG}{ext}'
 if RUN_TAG:
     print(f"[nue_config] NO-FLASH-MATCH test: inputs/outputs use the '{RUN_TAG}' files and directories")
@@ -38,7 +43,9 @@ POT_LABEL  = r'$6.6\times10^{20}$ POT'
 FINAL_STAGE = f"sel_{nue_sel.CUT_NAMES_MORE[-1]}"
 FINAL_CUT   = FINAL_STAGE.replace('sel_', '')
 
-PROD      = '/exp/sbnd/data/users/castalyf/nue_sel/production_files/gen1_v2611'
+PROD_NOM  = '/exp/sbnd/data/users/castalyf/nue_sel/production_files/gen1_v2611'
+PROD_NOFM = '/exp/sbnd/data/users/castalyf/nue_sel/production_files/gen1_nofm'    # all *_nofm dfs (FM = 0)
+PROD      = PROD_NOFM if RUN_TAG else PROD_NOM
 PROD_SYST = '/exp/sbnd/data/users/castalyf/nue_sel/production_files/gen1_v2610'   # weights not reprocessed: matched to the MC by (run, subrun, evt)
 SEL_FILE          = f'{DF_OUT_DIR}/selected_nuecc_qual.df'
 DF_FILE           = _tag(f'{PROD}/mc1e20_nueCC.df')
@@ -92,13 +99,37 @@ for _f, _cmd in [(DATA_FILE, 'onbeam'), (OFFBEAM_FILE, 'offbeam')]:
 WEIGHTS_FILE      = f'{PROD_SYST}/mc1e20_nueCC_syst_2610.df'
 WEIGHTS_FILE_lowE = f'{PROD_SYST}/mc1e20_lowE_syst_2610.df'
 if RUN_TAG:     # weights exist only for preselected ν → the no-FM preselection needs its own files
-    WEIGHTS_FILE      = f'{PROD}/mc1e20_nueCC_syst{RUN_TAG}.df'
-    WEIGHTS_FILE_lowE = f'{PROD}/mc1e20_lowE_syst{RUN_TAG}.df'
+    WEIGHTS_FILE      = f'{PROD}/mc1e20_nueCC{RUN_TAG}_syst.df'     # name written by makedf/merge_v2.py
+    WEIGHTS_FILE_lowE = f'{PROD}/mc1e20_lowE{RUN_TAG}_syst.df'
+
+# ── Input paths set in the notebook's first cell (PATHS dict → env NUECC_PATHS, set before this
+#    import) take precedence over the defaults above. Keys: DF_FILE, LOWE_FILE, INTIME_FILE,
+#    DATA_FILE, OFFBEAM_FILE, WEIGHTS_FILE, WEIGHTS_FILE_lowE (any subset).
+INPUT_KEYS = ('DF_FILE', 'LOWE_FILE', 'INTIME_FILE', 'DATA_FILE', 'OFFBEAM_FILE',
+              'WEIGHTS_FILE', 'WEIGHTS_FILE_lowE')
+if os.environ.get('NUECC_PATHS'):
+    import json as _json
+    _over = _json.loads(os.environ['NUECC_PATHS'])
+    _bad = set(_over) - set(INPUT_KEYS)
+    if _bad:
+        raise KeyError(f'[nue_config] unknown PATHS key(s) {sorted(_bad)}; allowed: {INPUT_KEYS}')
+    globals().update({k: v for k, v in _over.items() if v})
+_missing = [f for f in (DF_FILE, LOWE_FILE, INTIME_FILE, DATA_FILE, OFFBEAM_FILE,
+                        WEIGHTS_FILE, WEIGHTS_FILE_lowE) if not os.path.exists(f)]
+if _missing:
+    print('[nue_config] input file(s) not found (cells reading them will fail):\n  '
+          + '\n  '.join(_missing))
 
 # Loaded samples (no event frames) written by nue_unblinding.ipynb §1.4, read by nue_syst.ipynb §1.2
 SAMPLE_CACHE = f'{DF_OUT_DIR}/unblinding_samples.pkl'
 INPUT_FILES = dict(SEL_FILE=SEL_FILE, DF_FILE=DF_FILE, LOWE_FILE=LOWE_FILE, INTIME_FILE=INTIME_FILE,
-                   DATA_FILE=DATA_FILE, OFFBEAM_FILE=OFFBEAM_FILE)
+                   DATA_FILE=DATA_FILE, OFFBEAM_FILE=OFFBEAM_FILE)     # sample-cache key (no weights)
+print(f"[nue_config] FM = {nue_sel.FM}: inputs\n"
+      + '\n'.join(f'  {k:<18s}{v}' for k, v in {**INPUT_FILES, 'WEIGHTS_FILE': WEIGHTS_FILE,
+                                                 'WEIGHTS_FILE_lowE': WEIGHTS_FILE_lowE}.items())
+      + f"\n  outputs → {DF_OUT_DIR}, {SYST_DIR}, plots under {('./plots' + RUN_TAG) if RUN_TAG else '.'}/")
+if RUN_TAG and os.path.isdir(f'./nuecc_dfs{RUN_TAG}'):
+    print(f'[nue_config] old ./nuecc_dfs{RUN_TAG}/ still exists: outputs now go to {DF_OUT_DIR}/')
 
 # ══════════════════════════════════════════════════════════════════════════════
 # Plot output directories

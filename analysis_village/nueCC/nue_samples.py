@@ -21,7 +21,7 @@ import pandas as pd
 import nue_helpers as nh
 import nue_selection as nue_sel
 
-CACHE_VERSION = 1
+CACHE_VERSION = 2   # 2: dirt-event cosmics kept (nue_helpers.load_lowE_sample)
 OVF_COLS = ('reco_ke', 'reco_p', 'true_ke', 'true_p')
 
 # reco dicts {'reco_ke', 'reco_costheta', 'reco_p'} that get the overflow
@@ -62,12 +62,13 @@ def _slim_cut_flow(cf):
 # ══════════════════════════════════════════════════════════════════════════════
 def sideband_table(frame, ke_max, truth_cat=None):
     """Leading-shower table of the photon sideband in the layout of a selection frame:
-    columns reco_ke / reco_costheta (leading e/γ shower, KE overflow → last bin), truth_cat and the
+    columns reco_ke / reco_costheta / reco_p (leading e/γ shower, KE/p overflow → last bin), truth_cat and the
     stage column 'sel_sideband' (= in_sb). Every row of `frame` is kept (N-1 rows have
     sel_sideband False). truth_cat: Series indexed like the interactions (missing → 7 = cosmic)."""
     tc = frame['truth_cat'] if 'truth_cat' in frame else truth_cat.reindex(frame.index)
+    extra = {'reco_p': frame['p'].clip(upper=ke_max - 1e-6)} if 'p' in frame else {}   # → 2D index
     return pd.DataFrame({'reco_ke': frame['ke'].clip(upper=ke_max - 1e-6),
-                         'reco_costheta': frame['costheta'],
+                         'reco_costheta': frame['costheta'], **extra,
                          'truth_cat': tc.fillna(nh.TRUTH_CAT_COSMIC).astype(int),
                          'sel_sideband': frame['in_sb'].astype(bool)}, index=frame.index)
 

@@ -76,6 +76,7 @@ def load_sel_topo(sel_file, df_file=None, verbose=True):
     statsdf   : pd.DataFrame  (only if df_file given)
     """
     sel_topo = pd.read_hdf(sel_file)
+    check_cut_signature(sel_file, verbose=verbose)
     if sel_topo.index.duplicated().any():
         n_dup = sel_topo.index.duplicated().sum()
         if verbose:
@@ -551,17 +552,14 @@ def load_lowE_sample(lowe_file, target_pot, data_total_pot, final_stage=None, ve
 
     il = list(range(evtdf.index.nlevels - 1))
 
-    # The dirt sample's cosmics are already predicted by the off-beam data and the
-    # main MC; keep only its neutrino interactions (dirt ν) to avoid counting them twice.
-    _tc = truth_info['truth_cat'].reindex(evtdf.groupby(level=il).size().index)
-    _cosmic = _tc.index[_tc.fillna(TRUTH_CAT_COSMIC) == TRUTH_CAT_COSMIC]
-    _row_inter = evtdf.index.droplevel(-1)
-    for stage, d in cut_flow.items():
-        d['inter_index'] = d['inter_index'].difference(_cosmic)
-        d['particle_mask'] = pd.Series(_row_inter.isin(d['inter_index']), index=evtdf.index)
-    evtdf = evtdf[~_row_inter.isin(_cosmic)]
+    # Keep the cosmics overlaid on the dirt events (truth_cat 7). Each sample covers its own gates:
+    # off-beam data = the (1 − f) gates with no ν trigger; main MC = gates triggered by a ν in the
+    # detector (its cosmics kept); dirt MC = gates triggered by a dirt ν, whose overlaid cosmics no other
+    # sample predicts. Dropping them (as before Dec 2026) under-predicted the preselection by ~11%.
     if verbose:
-        print(f'LowE: dropped {len(_cosmic):,} cosmic interactions (predicted by off-beam + main MC)')
+        _tc = truth_info['truth_cat'].reindex(evtdf.groupby(level=il).size().index)
+        print(f'LowE: {int((_tc.fillna(TRUTH_CAT_COSMIC) == TRUTH_CAT_COSMIC).sum()):,} cosmic interactions '
+              f'in dirt events kept (part of the dirt prediction)')
 
     if verbose:
         for stage, d in cut_flow.items():
@@ -1207,9 +1205,46 @@ def build_and_save_selection(path, presel_inter, truth_cat_presel,
     sel["pot_scale"] = np.float32(pot_scale)
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
     sel.to_hdf(path, key=_SEL_HDF_KEY, mode="w", complevel=1, complib="blosc")
+    write_cut_signature(path)
     size_mb = os.path.getsize(path) / 1024**2
     print(f"Saved selection df → {path}  shape={sel.shape}  size={size_mb:.1f} MB")
     return sel
+
+def cut_signature_path(sel_file):
+    return os.path.splitext(os.path.abspath(sel_file))[0] + "_cuts.json"
+
+
+def write_cut_signature(sel_file):
+    """Record the cuts (nue_selection.cut_signature) the selection file was made with."""
+    import json
+    import nue_selection as _ns
+    with open(cut_signature_path(sel_file), "w") as fh:
+        json.dump(_ns.cut_signature(), fh, indent=1)
+
+
+def check_cut_signature(sel_file, verbose=True):
+    """The MC selection is read from sel_file but data / off-beam / dirt are selected live with the
+    current nue_selection.py: both must use the same cuts. Raises if they differ."""
+    import json
+    import nue_selection as _ns
+    p = cut_signature_path(sel_file)
+    if not os.path.exists(p):
+        if verbose:
+            print(f"WARNING: {p} not found: cannot check that {os.path.basename(sel_file)} was made with "
+                  f"the current cuts / thresholds (re-run nue_selection.ipynb to write it)")
+        return None
+    saved, now = json.load(open(p)), _ns.cut_signature()
+    diff = [f"{k}: file {saved.get(k)} ≠ now {now[k]}" for k in ("FM", "cuts", "sideband_stage")
+            if saved.get(k) != now[k]]
+    st, nt = saved.get("thresholds", {}), now["thresholds"]
+    diff += [f"{k}: file {st.get(k)} ≠ now {nt.get(k)}" for k in sorted(set(st) | set(nt))
+             if st.get(k) != nt.get(k)]
+    if diff:
+        raise ValueError(f"{sel_file} was made with other cuts than nue_selection.py now applies "
+                         f"to data:\n  " + "\n  ".join(diff)
+                         + "\nRe-run nue_selection.ipynb (same FM), or restore those thresholds.")
+    return True
+
 
 def load_selection(path):
     return pd.read_hdf(path, key=_SEL_HDF_KEY)
@@ -1968,3 +2003,114 @@ def load_intime_sample(intime_file, intime_scale, final_stage=None, verbose=True
                reco_fv=extract_reco(evtdf, fv_idx, il))
     del evtdf; gc.collect()
     return out
+
+# ══════════════════════════════════════════════════════════════════════════════
+# OmniFold universe weights (nue_syst.ipynb §5.2 → Omnifold_SBND)
+# ══════════════════════════════════════════════════════════════════════════════
+
+# How each family's universes enter the OmniFold uncertainty (see Omnifold_SBND/README.md):
+#   'sim'  : the universe reweights the SIMULATION, the nominal (pseudo-)data is unfolded with it
+#            → response / efficiency uncertainty only (the measured cross section is not varied).
+#            Same as the 'xsec' mode of the Wiener-SVD covariances for the cross-section model.
+#   'data' : the universe reweights the (pseudo-)DATA, unfolded with the nominal simulation.
+#            Used for the flux (σ = N / Φ_CV: a flux shift acts as an event-rate change, the
+#            Wiener-SVD 'rate' convention) and for the data statistics.
+OMNIFOLD_ROLE = {'genie': 'sim', 'extra_xsec': 'sim', 'g4': 'sim', 'mcstat': 'sim',
+                 'flux': 'data', 'datastat': 'data'}
+
+
+def export_omnifold_universe_weights(weights_file, df_file, true_sig, out_dir, n_poisson=100,
+                                     seed=42, clip=10.0, verbose=True):
+    """Per-event universe weights for every true signal ν (the OmniFold event list = the rows of
+    true_sig, in order; selected or not), one .npy per source + universe_weights_manifest.json.
+
+    multisim dials (flux knobs, G4)  → their stored universes
+    ±1σ / morph dials (GENIE, extra) → 2 universes: w(+1σ) and the mirror 2 − w(+1σ)
+                                       (the 100-universe ±1σ copies of nue_syst hold the same 2)
+    mcstat   → Poisson(1) per event (simulation statistics, role 'sim')
+    datastat → Poisson(1) per event (data statistics, role 'data')
+    ν without a weight match (weight file made from another file list) get, per universe, the mean
+    weight of the matched ν in the same true (cosθ, p) analysis bin (same relative variation, as
+    _fill_missing_weights does for the selected events). Dials that do not change any signal ν
+    (all weights 1, e.g. NC-only knobs) are not exported.
+    Returns the manifest."""
+    import json
+    os.makedirs(out_dir, exist_ok=True)
+    n = len(true_sig)
+    # combined mcnu sets (G4 is only there) and the per-knob mcnu_full table
+    mcnu_df, src_cols = load_and_classify_weights(weights_file, 'Main MC', verbose=False)
+    main_w = align_true_signal_weights(df_file, weights_file, mcnu_df, src_cols, true_sig, verbose=verbose)
+    del mcnu_df; gc.collect()
+    full_w = load_mcnu_full_true_signal(weights_file, df_file, true_sig, verbose=verbose)
+    knobs = knob_sources(full_w)
+    main = split_sources(src_cols)
+    # the combined Flux / GENIE (and extra-xsec, once per-knob dials exist) sets are cross-checks
+    # in nue_syst; the per-knob dials replace them
+    drop = {'flux', 'genie'} | ({'extra_xsec'} if any(v['family'] == 'extra_xsec' for v in knobs.values())
+                                else set())
+    sources = {**{k: (v, main_w) for k, v in main.items() if v['family'] not in drop},
+               **{k: (v, full_w) for k, v in knobs.items()}}
+
+    # true (cosθ, p) cell of every ν, for the unmatched-weight fill
+    from nue_xsec_helpers import ANALYSIS_BINS as _AB
+    _cb = np.clip(np.digitize(true_sig['true_costheta'].to_numpy(float), _AB['reco_costheta']) - 1,
+                  0, len(_AB['reco_costheta']) - 2)
+    _pb = np.clip(np.digitize(np.minimum(true_sig['true_p'].to_numpy(float), _AB['reco_ke'][-1] - 1e-6),
+                              _AB['reco_ke']) - 1, 0, len(_AB['reco_ke']) - 2)
+    cell = _cb * (len(_AB['reco_ke']) - 1) + _pb
+    ncell = (len(_AB['reco_costheta']) - 1) * (len(_AB['reco_ke']) - 1)
+    skipped = []
+
+    def _fill(w):
+        miss = ~np.isfinite(w).all(axis=1)
+        if miss.any():
+            ok = ~miss
+            for u in range(w.shape[1]):
+                sm = np.bincount(cell[ok], np.clip(w[ok, u], 0.0, clip), ncell)
+                nn = np.bincount(cell[ok], minlength=ncell)
+                w[miss, u] = np.where(nn > 0, sm / np.maximum(nn, 1), 1.0)[cell[miss]]
+        return w, miss
+
+    def _save(key, w, family, kind):
+        w = np.array(w, dtype=np.float64)
+        w, miss = _fill(w)
+        w = np.clip(np.nan_to_num(w, nan=1.0), 0.0, clip).astype(np.float32)
+        if kind != 'poisson' and np.allclose(w, 1.0, atol=1e-5):
+            skipped.append(key)
+            return
+        fname = f'{key}_universe_weights.npy'
+        np.save(os.path.join(out_dir, fname), w)
+        fam = {'extra_xsec': 'genie'}.get(family, family)          # FAMILY_MERGE
+        manifest[key] = dict(family=fam, kind=kind, role=OMNIFOLD_ROLE[family], n_univ=int(w.shape[1]),
+                             file=fname, n_unmatched=int(miss.sum()))
+
+    manifest = {}
+    for key, (s, tab) in sources.items():
+        if s['dial_type'] == 'multisim':
+            _save(key, tab[s['cols']].to_numpy(dtype=np.float32), s['family'], 'multisim')
+        else:                                        # ±1σ / morph: +1σ and its mirror
+            w1 = tab[s['cols'][0]].to_numpy(dtype=np.float32)
+            _save(key, np.stack([w1, 2.0 - w1], axis=1), s['family'], 'pm1sigma')
+    from numpy.random import SeedSequence, Generator, PCG64
+    for key, off in (('mcstat', 0), ('datastat', 1)):
+        kids = SeedSequence([seed, off]).spawn(n_poisson)
+        _save(key, np.stack([Generator(PCG64(k)).poisson(1.0, size=n) for k in kids], axis=1),
+              key, 'poisson')
+    # stale files of the old (selected-only, per-bin) export
+    for f in os.listdir(out_dir):
+        if f.endswith('_universe_weights.npy') and f[:-len('_universe_weights.npy')] not in manifest:
+            os.remove(os.path.join(out_dir, f))
+    with open(os.path.join(out_dir, 'universe_weights_manifest.json'), 'w') as fh:
+        json.dump(manifest, fh, indent=1)
+    if verbose:
+        from collections import Counter
+        c = Counter((m['family'], m['kind'], m['role']) for m in manifest.values())
+        print(f"Exported {len(manifest)} sources for {n:,} true signal ν → {out_dir}")
+        for (fam, kind, role), k in sorted(c.items()):
+            nu = sum(m['n_univ'] for m in manifest.values() if (m['family'], m['kind'], m['role']) == (fam, kind, role))
+            print(f"  {fam:<9s} {kind:<9s} role={role:<5s} {k:3d} sources  {nu:5d} universes")
+        um = max(m['n_unmatched'] for m in manifest.values())
+        print(f"  ν without a weight match (bin-average weight): up to {um:,} ({um / n:.1%})")
+        if skipped:
+            print(f"  not exported, no effect on any signal ν: {', '.join(skipped)}")
+    return manifest

@@ -1,390 +1,250 @@
+#!/usr/bin/env python3
 """
 build_detsys_covariances.py
 ---------------------------
-Build detector-variation covariance matrices for the nueCC analysis.
+Detector-variation shifts for the nueCC systematics budget (nue_syst.ipynb section 2.10).
 
-This version reads from .df files produced by run_df_maker.py with
-nueCC_detvar.py config (data-mode loader). It applies the SAME selection
-code (nue_selection.shower_qual_cuts) as the nominal MC and data, ensuring
-identical cuts.
+Input : the small selection tables of make_detvar_selection.py (one per DetVar sample).
+Output: saved_syst/detsys_shifts.npz + detsys_shifts.json, and plots in plots_syst/detsys/.
 
-Method: unisim (shape-only, no matched CV)
-  1. Load sel_topo pickle for nominal histograms
-  2. Load det-var .df files, apply shower_qual_cuts, extract reco observables
-  3. Shape-normalise det-var to nominal, compute covariance
-  4. Save NPZ compatible with the notebook's cov_results format
+Method (unisim, as in the L. Tung nueCC technote, section 3.4 / Eq. 8):
+  * each sample is selected with the nominal selection; rates are per POT of that sample;
+  * signal (truth_cat 0) and background (truth_cat 1-7, incl. CORSIKA cosmics) separately, in the
+    analysis bins (reco_ke, reco_costheta and the 2D reco_pc2d), same overflow as the nominal;
+  * 'single' variation : f = rate(var) / rate(cv) - 1
+    'pair'  variation  : f = (rate(+) - rate(-)) / (rate(+) + rate(-))   (half the +-1 sigma swing)
+  * nue_syst.ipynb applies f to ITS central value: d_sig = f_sig * sig_cv, d_bkg = f_bkg * bkg_cv,
+    covariance = outer(d, d) per variation (1 universe), summed into the 'detsys' family.
+    Detector effects change the response, so the signal enters as an event-rate change (no
+    xsec-mode correction; the true distribution is the same in every DetVar sample).
+  * MC statistics of the comparison: 200 bootstrap replicas with Poisson(1) weights that are a
+    deterministic function of (run, subrun, event) — the same event gets the same weight in a
+    variation and in its CV, so the shared statistics cancel and only the real change remains.
+    The bootstrap error of every shift is saved and reported (shift / error = significance).
 
-Usage:
-  python3 build_detsys_covariances.py
-  python3 build_detsys_covariances.py --vars wiremodxtheta
-  python3 build_detsys_covariances.py --check-nominal
-  python3 build_detsys_covariances.py --check-detvar wiremodxtheta
+Usage (from analysis_village/nueCC):
+    python3 detvar/build_detsys_covariances.py
+    python3 detvar/build_detsys_covariances.py --allow-partial      # test tables (--max-subkeys)
 """
+import argparse, json, math, os, sys, time
 
-import os, sys, argparse, warnings, gc
+HERE = os.path.dirname(os.path.abspath(__file__))
+NUECC = os.path.dirname(HERE)
+for p in (NUECC, os.path.dirname(os.path.dirname(NUECC)), HERE):
+    if p not in sys.path:
+        sys.path.insert(0, p)
+os.environ.setdefault('NUECC_FM', '1')
+
 import numpy as np
 import pandas as pd
 import matplotlib
-matplotlib.use("Agg")
+matplotlib.use('Agg')
 import matplotlib.pyplot as plt
 
-# ── Must be importable from the nueCC analysis directory ──────────────────────
-NUECC_DIR = "/home/castalyf/cafpyana/analysis_village/nueCC"
-for p in [NUECC_DIR, "/home/castalyf/cafpyana", "/home/castalyf/cafpyana/pyanalib"]:
-    if p not in sys.path:
-        sys.path.insert(0, p)
+import nue_selection as nsel
+import nue_samples as nsam
+import nue_xsec_helpers as xh
+from nue_config import COV_VAR_CFGS, KE_MAX, PC2D, SYST_DIR, PLOT_DIRS
+import detvar_samples as DS
 
-import nue_selection as nue_sel
-import nue_helpers as nh
+ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+ap.add_argument('--sel-dir', default=DS.SEL_DIR)
+ap.add_argument('--out', default=os.path.join(NUECC, SYST_DIR.lstrip('./')))
+ap.add_argument('--plot-dir', default=os.path.join(NUECC, PLOT_DIRS['detsys'].lstrip('./')))
+ap.add_argument('--n-boot', type=int, default=200)
+ap.add_argument('--allow-partial', action='store_true', help='accept test tables (--max-subkeys)')
+ap.add_argument('--samples', nargs='*', default=None,
+                help='override: map sample keys to other tables, e.g. cv=nomtest (tests)')
+args = ap.parse_args()
 
-# ── CLI ───────────────────────────────────────────────────────────────────────
-parser = argparse.ArgumentParser()
-parser.add_argument("--vars", nargs="+", default=None)
-parser.add_argument("--no-plots", action="store_true")
-parser.add_argument("--check-nominal", action="store_true")
-parser.add_argument("--check-detvar", type=str, default=None,
-                    help="Run diagnostics on a det-var .df file and exit")
-args = parser.parse_args()
-
-# ── Paths ─────────────────────────────────────────────────────────────────────
-SEL_TOPO_PKL = f"{NUECC_DIR}/nuecc_dfs/selected_nuecc_qual.pkl"
-SYST_DIR     = f"{NUECC_DIR}/saved_syst"
-PLOT_DIR     = f"{NUECC_DIR}/plots_syst/detsys"
-FINAL_STAGE  = "sel_vertex_distance"
-FINAL_CUT    = "vertex_distance"       # key in shower_qual_cuts output
-
-# ── Det-var .df file paths (produced by run_df_maker.py + nueCC_detvar.py) ───
-DETVAR_DF_BASE = "/exp/sbnd/data/users/castalyf/nue_sel/production_files/detvar/detvar_dfs"
-DETVAR_DFS = {
-    "wiremodxtheta": f"{DETVAR_DF_BASE}/wiremodxtheta/detvar_wiremodxtheta.df",
-    "wiremodyz":     f"{DETVAR_DF_BASE}/wiremodyz/detvar_wiremodyz.df",
-}
-vars_to_run = args.vars or list(DETVAR_DFS.keys())
-
-# ── Binning — MUST match nue_syst_v2.ipynb Cell 4 ────────────────────────────
-RECO_BINS = np.linspace(0, 2000, 8)   # 7 bins for reco_ke
-COS_BINS  = np.linspace(-1, 1, 11)    # 10 bins for reco_costheta
-_m_e      = 0.511  # MeV/c²
-
-VARIABLES = {
-    "reco_ke":       {"bins": RECO_BINS, "xlabel": r"Reco leading-$e^-$ KE [MeV]"},
-    "reco_costheta": {"bins": COS_BINS,  "xlabel": r"Reco leading-$e^-$ $\cos\theta$"},
-}
-
-os.makedirs(PLOT_DIR, exist_ok=True)
+FINAL = f'sel_{nsel.CUT_NAMES_MORE[-1]}'
+EPS = 1e-8
+ALIAS = dict(s.split('=') for s in (args.samples or []))
 
 
-# ── Load and select from a det-var .df file ───────────────────────────────────
-
-def load_detvar_and_select(df_path, verbose=True):
-    """
-    Load a det-var .df (data-mode), apply shower_qual_cuts, extract
-    reco_ke and reco_costheta for the leading electron at each cut stage.
-
-    Uses the SAME selection code as the nominal MC and data notebooks.
-
-    Returns
-    -------
-    dict with 'reco_ke', 'reco_costheta', 'reco_p' arrays at final selection,
-    plus 'cut_flow' dict and 'evtdf' for diagnostics.
-    """
-    if not os.path.exists(df_path):
-        raise FileNotFoundError(f"Det-var .df not found: {df_path}")
-
-    if verbose:
-        print(f"  Loading: {df_path}")
-
-    evtdf = pd.read_hdf(df_path, key="evt_0")
-    if verbose:
-        print(f"  Shape: {evtdf.shape}")
-        print(f"  Index: {evtdf.index.names} (nlevels={evtdf.index.nlevels})")
-
-    # Apply the SAME selection as the nominal
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore")
-        cut_flow = nue_sel.shower_qual_cuts(evtdf)
-
-    il = list(range(evtdf.index.nlevels - 1))
-
-    if verbose:
-        print(f"  Cut flow:")
-        for stage, d in cut_flow.items():
-            print(f"    {stage:<30s}: {len(d['inter_index']):>8,}")
-
-    # Extract reco observables at final stage
-    final_idx = cut_flow[FINAL_CUT]["inter_index"]
-
-    if len(final_idx) == 0:
-        if verbose:
-            print(f"  No events at final stage — returning empty")
-        return {
-            "reco_ke": np.array([]),
-            "reco_costheta": np.array([]),
-            "reco_p": np.array([]),
-            "cut_flow": cut_flow,
-            "n_final": 0,
-        }
-
-    # Use the same extraction as the notebook's _extract_reco
-    rp = evtdf["rec"]["dlp"]["particles"]
-    pid_c = ('pid', '') if ('pid', '') in rp.columns else 'pid'
-    cal_c = ('calo_ke', '') if ('calo_ke', '') in rp.columns else None
-    ke_c  = ('ke', '') if ('ke', '') in rp.columns else 'ke'
-
-    # Select electron candidates at final stage
-    ele = rp[rp.index.droplevel(-1).isin(final_idx) & (rp[pid_c] == 1)]
-    if ele.empty:
-        if verbose:
-            print(f"  No electron particles at final stage")
-        return {
-            "reco_ke": np.array([]),
-            "reco_costheta": np.array([]),
-            "reco_p": np.array([]),
-            "cut_flow": cut_flow,
-            "n_final": 0,
-        }
-
-    # Leading electron by KE
-    ke_src = ele[cal_c] if cal_c is not None and cal_c in ele.columns else ele[ke_c]
-    lead_idx = ke_src.groupby(level=il).idxmax().dropna()
-
-    if lead_idx.empty:
-        return {
-            "reco_ke": np.array([]),
-            "reco_costheta": np.array([]),
-            "reco_p": np.array([]),
-            "cut_flow": cut_flow,
-            "n_final": 0,
-        }
-
-    lmi = pd.MultiIndex.from_tuples(lead_idx.values, names=ele.index.names)
-    ld = ele.loc[lmi]
-    ld.index = lead_idx.index
-
-    reco_ke = ld[cal_c if cal_c is not None and cal_c in ld.columns else ke_c].dropna()
-    reco_p  = np.sqrt(((reco_ke + _m_e)**2 - _m_e**2).clip(0))
-
-    # cos(theta) from start_dir
-    try:
-        dx = [c for c in rp.columns if 'start_dir' in str(c) and 'I0' in str(c)][0]
-        dy = [c for c in rp.columns if 'start_dir' in str(c) and 'I1' in str(c)][0]
-        dz = [c for c in rp.columns if 'start_dir' in str(c) and 'I2' in str(c)][0]
-        dd = ele.loc[lmi, [dx, dy, dz]]
-        dd.index = lead_idx.index
-        pm = np.sqrt(dd[dx]**2 + dd[dy]**2 + dd[dz]**2).replace(0, np.nan)
-        reco_cos = (dd[dz] / pm).dropna()
-    except (IndexError, KeyError):
-        reco_cos = pd.Series(np.nan, index=reco_ke.index)
-
-    result = {
-        "reco_ke":       reco_ke.values.astype(float),
-        "reco_costheta": reco_cos.values.astype(float),
-        "reco_p":        reco_p.values.astype(float),
-        "cut_flow":      cut_flow,
-        "n_final":       len(final_idx),
-    }
-
-    if verbose:
-        print(f"  Final: {result['n_final']} interactions, "
-              f"{len(result['reco_ke'])} electrons")
-        if len(result['reco_ke']) > 0:
-            print(f"  reco_ke  : {result['reco_ke'].mean():.1f} ± "
-                  f"{result['reco_ke'].std():.1f} MeV")
-            print(f"  reco_cos : {result['reco_costheta'].mean():.3f} ± "
-                  f"{result['reco_costheta'].std():.3f}")
-
-    del evtdf
-    gc.collect()
-    return result
+# ── samples ──────────────────────────────────────────────────────────────────────────────────────
+def load_sample(key):
+    name = ALIAS.get(key, key)
+    mf, tf = f'{args.sel_dir}/{name}_meta.json', f'{args.sel_dir}/{name}_sel.pkl'
+    if not os.path.exists(mf):
+        return None
+    meta = json.load(open(mf))
+    problems = []
+    if meta.get('cut_signature') != nsel.cut_signature():
+        problems.append('made with other cuts (cut signature differs)')
+    if meta.get('partial') and not args.allow_partial:
+        problems.append('partial test table (--max-subkeys)')
+    if meta.get('final_stage') != FINAL:
+        problems.append(f"final stage {meta.get('final_stage')} != {FINAL}")
+    if problems:
+        raise RuntimeError(f'{tf}: ' + '; '.join(problems) +
+                           f'\n  -> python3 detvar/make_detvar_selection.py --key {name} --redo')
+    t = pd.read_pickle(tf)
+    t = t[t[FINAL]].copy()                                   # only the selected interactions
+    nsam.clip_overflow_frame(t, KE_MAX)
+    xh.add_serial_columns(t, PC2D)
+    if {'run', 'subrun', 'evt'} <= set(t.columns) and (t['run'] >= 0).all():
+        ek = (t['run'].to_numpy(np.uint64) * np.uint64(10**12) + t['subrun'].to_numpy(np.uint64) * np.uint64(10**6)
+              + t['evt'].to_numpy(np.uint64))
+    else:                                                    # no header: independent per sample
+        ek = np.uint64(hash(name) % 2**31) * np.uint64(2**32) + np.arange(len(t), dtype=np.uint64)
+    return dict(key=key, table=name, meta=meta, df=t, ek=ek, pot=float(meta['pot']),
+                mc=meta.get('mode') == 'mc')
 
 
-# ── Nominal loading ──────────────────────────────────────────────────────────
-
-def load_nominal():
-    print(f"Loading nominal: {SEL_TOPO_PKL}")
-    sel = pd.read_pickle(SEL_TOPO_PKL)
-    print(f"  Shape: {sel.shape}")
-    return sel
-
-
-def check_nominal(sel):
-    ps = float(sel["pot_scale"].iloc[0])
-    print(f"\n── Nominal diagnostics ──")
-    print(f"  pot_scale        : {ps:.4f}")
-    print(f"  n_passing final  : {sel[FINAL_STAGE].sum():,}")
-    print(f"  n_signal passing : {(sel['is_sig'] & sel[FINAL_STAGE]).sum():,}")
-    print(f"  n_bkg passing    : {(sel[FINAL_STAGE] & sel['truth_cat'].between(1,6)).sum():,}")
-    passed = sel[sel[FINAL_STAGE]]
-    for var, cfg in VARIABLES.items():
-        v = passed[var].dropna()
-        print(f"\n  {var}: n={len(v):,}  mean={v.mean():.1f}  std={v.std():.1f}")
+def splitmix(x):
+    x = (x + np.uint64(0x9E3779B97F4A7C15)) & np.uint64(0xFFFFFFFFFFFFFFFF)
+    z = x
+    z = ((z ^ (z >> np.uint64(30))) * np.uint64(0xBF58476D1CE4E5B9)) & np.uint64(0xFFFFFFFFFFFFFFFF)
+    z = ((z ^ (z >> np.uint64(27))) * np.uint64(0x94D049BB133111EB)) & np.uint64(0xFFFFFFFFFFFFFFFF)
+    return z ^ (z >> np.uint64(31))
 
 
-def nominal_hists(sel, pot_scale):
-    passed = sel[sel[FINAL_STAGE]]
-    sig_mask = passed["is_sig"]
-    bkg_mask = passed["truth_cat"].between(1, 6)
-    eps = 1e-8
-    hists = {}
-    for var, cfg in VARIABLES.items():
-        bins = cfg["bins"]
-        vals = passed[var].clip(bins[0], bins[-1] - eps)
-        sig_cv, _ = np.histogram(vals[sig_mask].dropna(), bins=bins,
-                                 weights=np.full(sig_mask.sum(), pot_scale))
-        bkg_cv, _ = np.histogram(vals[bkg_mask].dropna(), bins=bins,
-                                 weights=np.full(bkg_mask.sum(), pot_scale))
-        hists[var] = {"sig_cv": sig_cv, "bkg_cv": bkg_cv, "total_cv": sig_cv + bkg_cv}
-        print(f"  Nominal {var}: sig={sig_cv.sum():.1f}  bkg={bkg_cv.sum():.1f}")
-    return hists
+_POIS_CDF = np.cumsum([np.exp(-1.0) / math.factorial(k) for k in range(12)])
 
 
-# ── Histogram + covariance ───────────────────────────────────────────────────
-
-def detvar_hist(vals, bins, nom_total):
-    eps = 1e-8
-    v = np.asarray(vals, dtype=float)
-    v = v[np.isfinite(v)]
-    v = np.clip(v, bins[0], bins[-1] - eps)
-    h, _ = np.histogram(v, bins=bins)
-    h = h.astype(float)
-    if h.sum() > 0 and nom_total.sum() > 0:
-        h = h * (nom_total.sum() / h.sum())
-    return h
+def boot_weights(ek, n_boot):
+    """(n_boot, n_events) Poisson(1) weights, a fixed function of the event key."""
+    out = np.empty((n_boot, len(ek)), dtype=np.float32)
+    with np.errstate(over='ignore'):
+        for b in range(n_boot):
+            u = (splitmix(ek ^ splitmix(np.uint64(b + 1))) >> np.uint64(11)).astype(np.float64) / 2.0**53
+            out[b] = np.searchsorted(_POIS_CDF, u)
+    return out
 
 
-def plot_comparison(var, h_nom, h_var, det_var, save_path, xlabel):
-    bins = VARIABLES[var]["bins"]
-    fig, axes = plt.subplots(2, 1, figsize=(8, 7), sharex=True,
-                              gridspec_kw={"height_ratios": [3, 1]})
-    axes[0].step(bins, np.append(h_nom, h_nom[-1]),
-                 where="post", color="black", linewidth=2, label="Nominal MC")
-    axes[0].step(bins, np.append(h_var, h_var[-1]),
-                 where="post", color="red", linewidth=1.5,
-                 linestyle="--", label=f"Det-var: {det_var}")
-    axes[0].set_ylabel("Weighted events")
-    axes[0].legend()
-    axes[0].set_title(f"Det-sys comparison: {var} — {det_var}")
-    frac = (h_var - h_nom) / np.where(h_nom > 0, h_nom, 1)
-    axes[1].step(bins, np.append(frac, frac[-1]),
-                 where="post", color="red", linewidth=1.5)
-    axes[1].axhline(0, color="black", linewidth=1)
-    for y in [0.05, -0.05]:
-        axes[1].axhline(y, color="gray", linewidth=0.8, linestyle=":")
-    axes[1].set_xlabel(xlabel)
-    axes[1].set_ylabel("(var - nom) / nom")
-    axes[1].set_ylim(-0.5, 0.5)
-    plt.tight_layout()
-    plt.savefig(save_path, dpi=150)
-    plt.close()
-    print(f"  Plot: {save_path}")
+def rates(s, vcfg, W):
+    """Per-POT histograms (nominal + bootstrap) of signal, background and total."""
+    d, bins = s['df'], vcfg.bins
+    x = d[vcfg.name].clip(bins[0], bins[-1] - EPS).to_numpy(float)
+    ok = np.isfinite(x)
+    cat = d['truth_cat'].to_numpy()
+    masks = {'tot': ok}
+    if s['mc']:
+        masks['sig'] = ok & (cat == 0)
+        masks['bkg'] = ok & (cat >= 1) & (cat <= 7)
+    out = {}
+    for c, m in masks.items():
+        h0 = np.histogram(x[m], bins=bins)[0] / s['pot']
+        hb = np.stack([np.histogram(x[m], bins=bins, weights=W[b, m])[0] for b in range(len(W))]) / s['pot']
+        out[c] = (h0, hb)
+    return out
 
-
-# ── Main ──────────────────────────────────────────────────────────────────────
 
 def main():
-    sel = load_nominal()
+    t0 = time.time()
+    keys = set(DS.needed_samples(only_enabled=False))
+    S = {k: load_sample(k) for k in sorted(keys)}
+    have = {k for k, v in S.items() if v is not None}
+    print(f'DetVar selection tables in {args.sel_dir}:')
+    for k in sorted(keys):
+        s = S[k]
+        print(f'  {k:<17s} ' + ('missing' if s is None else
+              f"POT {s['pot']:.3e}  selected {len(s['df']):>7,}"
+              + (f"  signal {int((s['df']['truth_cat'] == 0).sum()):>6,}" if s['mc'] else '  (data mode, no truth)')
+              + (f"  [as table '{s['table']}']" if s['table'] != k else '')))
+    W = {k: boot_weights(S[k]['ek'], args.n_boot) for k in have}
 
-    if args.check_nominal:
-        check_nominal(sel)
-        return
-
-    if args.check_detvar:
-        var_name = args.check_detvar
-        if var_name not in DETVAR_DFS:
-            print(f"Unknown variation: {var_name}")
-            print(f"Available: {list(DETVAR_DFS.keys())}")
-            return
-        print(f"\n── Det-var diagnostics: {var_name} ──")
-        result = load_detvar_and_select(DETVAR_DFS[var_name], verbose=True)
-        return
-
-    pot_scale = float(sel["pot_scale"].iloc[0])
-    print(f"  pot_scale = {pot_scale:.4f}")
-    nom = nominal_hists(sel, pot_scale)
-
-    total_cov = {}
-    for var in VARIABLES:
-        nb = len(VARIABLES[var]["bins"]) - 1
-        total_cov[var] = {k: np.zeros((nb, nb))
-                          for k in ["cov_ms_ms", "cov_bs_bs", "cov_ms_bs", "cov_bs_ms"]}
-
-    for det_var in vars_to_run:
-        if det_var not in DETVAR_DFS:
-            print(f"\nSkipping {det_var}: no .df path defined")
-            continue
-
-        print(f"\n{'='*60}\nProcessing: {det_var}\n{'='*60}")
-        try:
-            result = load_detvar_and_select(DETVAR_DFS[det_var], verbose=True)
-        except Exception as e:
-            print(f"  ERROR: {e}")
-            import traceback; traceback.print_exc()
-            continue
-
-        if result["n_final"] == 0:
-            print(f"  No events for {det_var}, skipping")
-            continue
-
-        for var, cfg in VARIABLES.items():
-            bins = cfg["bins"]
-            nh_var = nom[var]
-            vals = result[var]
-
-            if len(vals) == 0:
+    shifts, info = {}, {}
+    for vcfg in COV_VAR_CFGS:
+        R = {k: rates(S[k], vcfg, W[k]) for k in have}
+        a, b = DS.CV17[1]
+        if a in R and b in R:                                 # v0.17.1 pseudo-CV
+            R[DS.CV17[0]] = {c: (0.5 * (R[a][c][0] + R[b][c][0]), 0.5 * (R[a][c][1] + R[b][c][1]))
+                             for c in R[a] if c in R[b]}
+        for name, v in DS.VARIATIONS.items():
+            need = [v['plus'], v['minus']] if v['kind'] == 'pair' else [v['var'], v['cv']]
+            if any(n is None or n not in R for n in need):
+                miss = [n for n in need if n is None or n not in R]
+                info.setdefault(name, dict(v, status=f'missing {miss}'))
                 continue
+            A, B = R[need[0]], R[need[1]]
+            st = dict(v, status='ok', samples=need)
+            for c in ('sig', 'bkg', 'tot'):
+                if c not in A or c not in B:
+                    continue
+                (a0, ab), (b0, bb) = A[c], B[c]
+                with np.errstate(divide='ignore', invalid='ignore'):
+                    if v['kind'] == 'pair':
+                        f0, fb = (a0 - b0) / (a0 + b0), (ab - bb) / (ab + bb)
+                    else:
+                        f0, fb = a0 / b0 - 1, ab / bb - 1
+                f0, fb = np.nan_to_num(f0), np.nan_to_num(fb)
+                shifts[f'{name}__{vcfg.name}__{c}'] = f0
+                shifts[f'{name}__{vcfg.name}__{c}_err'] = fb.std(axis=0)
+                if c != 'tot':                               # norm. shift of the total rate
+                    with np.errstate(divide='ignore', invalid='ignore'):
+                        if v['kind'] == 'pair':
+                            n0 = (a0.sum() - b0.sum()) / (a0.sum() + b0.sum())
+                        else:
+                            n0 = a0.sum() / b0.sum() - 1
+                    st.setdefault('norm', {})[f'{vcfg.name}_{c}'] = float(n0)
+            info[name] = st
+        # diagnostic: SPINE v0.17.1 (gain midpoint) vs v0.10.9 DetVar CV
+        if DS.CV17[0] in R and 'cv' in R and 'sig' in R['cv']:
+            for c in ('sig', 'bkg'):
+                with np.errstate(divide='ignore', invalid='ignore'):
+                    shifts[f'spine_version__{vcfg.name}__{c}'] = np.nan_to_num(R[DS.CV17[0]][c][0] / R['cv'][c][0] - 1)
 
-            h_var = detvar_hist(vals, bins, nh_var["total_cv"])
-            frac_shift = (h_var - nh_var["total_cv"]) / nh_var["total_cv"].clip(1e-6)
-
-            delta_s = frac_shift * nh_var["sig_cv"]
-            delta_b = frac_shift * nh_var["bkg_cv"]
-            total_cov[var]["cov_ms_ms"] += np.outer(delta_s, delta_s)
-            total_cov[var]["cov_bs_bs"] += np.outer(delta_b, delta_b)
-            total_cov[var]["cov_ms_bs"] += np.outer(delta_s, delta_b)
-            total_cov[var]["cov_bs_ms"] += np.outer(delta_b, delta_s)
-
-            centers = 0.5 * (bins[:-1] + bins[1:])
-            print(f"\n  {var} fractional shift ({det_var}):")
-            for c, f in zip(centers, frac_shift):
-                bar = ("+" if f >= 0 else "-") * min(int(abs(f) * 30), 30)
-                print(f"    {c:8.1f}: {f:+.4f}  {bar}")
-
-            if not args.no_plots:
-                plot_comparison(var, nh_var["total_cv"], h_var, det_var,
-                                os.path.join(PLOT_DIR, f"detsys_{det_var}_{var}.png"),
-                                cfg["xlabel"])
-
-    # ── Save ──────────────────────────────────────────────────────────────────
-    print(f"\n{'='*60}\nSaving\n{'='*60}")
-    for var, cfg in VARIABLES.items():
-        nh_var = nom[var]
-        tc = total_cov[var]
-        bins = cfg["bins"]
-
-        diag_sig = np.sqrt(np.diag(tc["cov_ms_ms"]).clip(0))
-        frac_sig = diag_sig / nh_var["sig_cv"].clip(1e-6)
-        diag_bkg = np.sqrt(np.diag(tc["cov_bs_bs"]).clip(0))
-        frac_bkg = diag_bkg / nh_var["bkg_cv"].clip(1e-6)
-
-        centers = 0.5 * (bins[:-1] + bins[1:])
-        print(f"\n  {var} det-sys fractional uncertainty:")
-        print(f"    {'bin':>10}  {'signal':>8}  {'bkg':>8}")
-        for c, fs, fb in zip(centers, frac_sig, frac_bkg):
-            print(f"    {c:10.1f}  {fs:7.4f}  {fb:7.4f}")
-
-        out_dir = os.path.join(SYST_DIR, var)
-        os.makedirs(out_dir, exist_ok=True)
-        out_path = os.path.join(out_dir, "detsys_cov_matrices.npz")
-        np.savez(out_path,
-                 ms=nh_var["sig_cv"], bs=nh_var["bkg_cv"],
-                 cov_ms_ms=tc["cov_ms_ms"], cov_bs_bs=tc["cov_bs_bs"],
-                 cov_ms_bs=tc["cov_ms_bs"], cov_bs_ms=tc["cov_bs_ms"],
-                 bins=bins, frac_unc_sig=frac_sig, frac_unc_bkg=frac_bkg,
-                 variations=np.array(vars_to_run))
-        print(f"  Saved: {out_path}")
-
-    print("\nDone.")
+    os.makedirs(args.out, exist_ok=True)
+    np.savez(f'{args.out}/detsys_shifts.npz', **shifts,
+             **{f'bins__{v.name}': np.asarray(v.bins, float) for v in COV_VAR_CFGS})
+    meta = dict(variations=info, samples={k: (S[k]['meta'] if S[k] else None) for k in sorted(keys)},
+                aliases=ALIAS, n_boot=args.n_boot, final_stage=FINAL, cut_signature=nsel.cut_signature(),
+                made=time.strftime('%Y-%m-%d %H:%M'))
+    json.dump(meta, open(f'{args.out}/detsys_shifts.json', 'w'), indent=1, default=str)
+    report(shifts, info)
+    plot(shifts, info)
+    print(f'\nSaved {args.out}/detsys_shifts.npz (+ .json)   [{time.time() - t0:.0f} s]')
 
 
-if __name__ == "__main__":
+def report(shifts, info):
+    print('\nDetector-variation shifts [%]  (shift / bootstrap error in brackets; |ratio| < 2 = not significant)')
+    for vn in ('reco_ke', 'reco_costheta'):
+        print(f'\n  {vn}')
+        for name, st in info.items():
+            if st['status'] != 'ok':
+                print(f"    {name:<14s} {'(enabled)' if st['enabled'] else '(report only)':<14s} {st['status']}")
+                continue
+            for c in ('sig', 'bkg'):
+                k = f'{name}__{vn}__{c}'
+                if k not in shifts:
+                    continue
+                f, e = shifts[k], shifts[k + '_err']
+                txt = ' '.join(f'{100 * x:+5.1f}({x / max(y, 1e-12):+4.1f})' for x, y in zip(f, e))
+                tag = 'enabled' if st['enabled'] else 'report'
+                print(f'    {name:<14s} {c:<3s} [{tag:<7s}] {txt}')
+    for vn in ('reco_ke', 'reco_costheta'):
+        k = f'spine_version__{vn}__sig'
+        if k in shifts:
+            print(f"\n  diagnostic, SPINE v0.17.1 (gain midpoint) vs v0.10.9 CV, signal, {vn}: "
+                  + ' '.join(f'{100 * x:+.1f}' for x in shifts[k])
+                  + '  (NOT an uncertainty: why one-sided modifier samples use the gain midpoint)')
+
+
+def plot(shifts, info):
+    os.makedirs(args.plot_dir, exist_ok=True)
+    for vcfg in [v for v in COV_VAR_CFGS if v.name != 'reco_pc2d']:
+        fig, axes = plt.subplots(1, 2, figsize=(14, 5), sharey=True)
+        b = vcfg.bins; cen = 0.5 * (b[:-1] + b[1:]); w = np.diff(b)
+        names = [n for n, s in info.items() if s['status'] == 'ok']
+        for ax, c, ttl in ((axes[0], 'sig', 'Signal'), (axes[1], 'bkg', 'Background')):
+            for i, n in enumerate(names):
+                k = f'{n}__{vcfg.name}__{c}'
+                if k not in shifts:
+                    continue
+                off = (i - (len(names) - 1) / 2) * 0.8 * w / max(len(names), 1)
+                ax.errorbar(cen + off, 100 * shifts[k], yerr=100 * shifts[k + '_err'], fmt='o' if info[n]['enabled'] else 'x',
+                            ms=4, capsize=2, label=info[n]['label'] + ('' if info[n]['enabled'] else ' [not in total]'))
+            ax.axhline(0, color='k', lw=0.8)
+            ax.set_title(f'{ttl}: detector-variation shift', fontsize=12)
+            ax.set_xlabel(vcfg.var_plot_name); ax.set_xticks(b)
+        axes[0].set_ylabel('Shift relative to CV [%]'); axes[1].legend(fontsize=8, ncol=1)
+        plt.tight_layout()
+        out = f'{args.plot_dir}/detsys_shifts_{vcfg.name}.png'
+        plt.savefig(out, dpi=130); plt.close()
+        print(f'  plot: {out}')
+
+
+if __name__ == '__main__':
     main()

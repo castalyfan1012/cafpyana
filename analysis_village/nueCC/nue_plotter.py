@@ -202,6 +202,9 @@ def threshold_plots(evtdf, cut_flow_result, cut_stage, metric_col,
                     fig_width=7, save_name=None, plot_folder="plots"):
     from nue_selection import PID_ELECTRON, classify_truth
     il = inter_levels(evtdf)
+    if cut_stage not in cut_flow_result:            # e.g. forward_electron (FM = 0) on a build_cut_flow result
+        from nue_selection import add_extra_cuts
+        cut_flow_result = add_extra_cuts(evtdf, cut_flow_result)
     presel_idx = cut_flow_result[cut_stage]["inter_index"]
     cat = truth_categories if truth_categories is not None else classify_truth(evtdf, verbose=False)
     rp_df = reco_particles(evtdf)._df
@@ -1474,6 +1477,9 @@ def threshold_plots_cumulative(evtdf, cut_flow_result, cut_stage,
     from nue_selection import leading_primary_electron, classify_truth
 
     il = inter_levels(evtdf)
+    if cut_stage not in cut_flow_result:            # e.g. forward_electron (FM = 0) on a build_cut_flow result
+        from nue_selection import add_extra_cuts
+        cut_flow_result = add_extra_cuts(evtdf, cut_flow_result)
     presel_idx = cut_flow_result[cut_stage]["inter_index"]
     cat = (truth_categories if truth_categories is not None
            else classify_truth(evtdf, verbose=False))
@@ -1615,6 +1621,7 @@ def plot_handscan_binning(sel_topo, stage_col, var_name,
                           data_reco, offbeam_reco, offbeam_weight,
                           dirt_reco, dirt_weight,
                           frac_unc_per_bin=None,
+                          frac_cov_matrix=None,
                           display_cats=None,
                           bins_override=None,
                           display_widths=None,
@@ -1631,6 +1638,9 @@ def plot_handscan_binning(sel_topo, stage_col, var_name,
 
     Parameters
     ----------
+    frac_cov_matrix : optional n_bins × n_bins fractional covariance (syst.), same bins. When given,
+        the band is sqrt(diag) and the χ² and Σ syst. use the FULL matrix (bin-to-bin correlations),
+        the same treatment as the post-CCBC plots; otherwise frac_unc_per_bin (diagonal only).
     xlabel : x-axis label; default 'Reco leading-e⁻ KE / cosθ' (set it when var_name holds another
         particle's kinematics, e.g. the leading shower of the photon sideband).
     bins_override : array of physical bin edges. If None, uses defaults.
@@ -1785,6 +1795,10 @@ def plot_handscan_binning(sel_topo, stage_col, var_name,
 
     # ── Syst band ─────────────────────────────────────────────────────────
     frac = None
+    if frac_cov_matrix is not None:
+        frac_cov_matrix = np.asarray(frac_cov_matrix, dtype=float)
+        assert frac_cov_matrix.shape == (n_bins, n_bins), (frac_cov_matrix.shape, n_bins)
+        frac_unc_per_bin = np.sqrt(np.diag(frac_cov_matrix).clip(0))
     if frac_unc_per_bin is not None:
         frac = np.asarray(frac_unc_per_bin, dtype=float)
         if len(frac) != n_bins:
@@ -1858,14 +1872,18 @@ def plot_handscan_binning(sel_topo, stage_col, var_name,
         dcf = dc.astype(float)
         cov = np.diag(np.where(dcf > 0, dcf, 1.0))
         cov += np.diag(ob_hist + dirt_hist)
-        if frac is not None:
-            cov += np.diag((frac * total_mc) ** 2)
+        if frac_cov_matrix is not None:          # full syst. covariance (correlated bins)
+            syst_cov = frac_cov_matrix * np.outer(total_mc, total_mc)
+        elif frac is not None:
+            syst_cov = np.diag((frac * total_mc) ** 2)
+        else:
+            syst_cov = np.zeros_like(cov)
+        cov += syst_cov
         c2, nd, pv = chi2_pvalue(dcf, total_mc, cov_matrix=cov)
         ds, ms = float(dcf.sum()), float(total_mc.sum())
         dp = ds / ms if ms > 0 else 0
         se = np.sqrt(ds) / ms if ms > 0 else 0
-        sye = (np.sqrt(np.sum((frac * total_mc) ** 2)) / ms
-               if frac is not None and ms > 0 else 0)
+        sye = np.sqrt(max(syst_cov.sum(), 0.0)) / ms if ms > 0 else 0   # correlations included
         stats_text = (f'$\\Sigma$ Data/Pred = {dp:.2f} $\\pm$ {se:.2f} (stat.) '
                       f'$\\pm$ {sye:.2f} (syst.)\n'
                       f'$\\chi^2$/ndf = {c2:.1f}/{nd}, p = {pv:.2f}')

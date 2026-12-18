@@ -58,11 +58,17 @@ PID_PION     = 3
 PID_PROTON   = 4
 
 # ── Flash matching on/off ─────────────────────────────────────────────────────
-# False = no-FM test (opt0finder issue): the valid_flashmatch stage passes everything, and the
-# inputs must be the *_nofm dfs (makedf/nueCC_*_nofm.py; the nominal evt is already FM-preselected).
-# nue_config.py then also switches every input / output path to its _nofm version.
-# Set it here, or with the environment variable NUECC_NO_FM=1 before the kernel starts.
-APPLY_FLASH_MATCH = os.environ.get("NUECC_NO_FM", "0") != "1"
+# Set by the `FM = 1 / 0` line at the top of each notebook's import cell, which exports it as the
+# environment variable NUECC_FM before this module is imported (default 1 when unset).
+# FM = 1: nominal selection with the flash-match cut (inputs: the nominal dfs).
+# FM = 0: no-FM test (opt0finder issue): the valid_flashmatch stage passes everything, the inputs are
+#         the *_nofm dfs (makedf/nueCC_*_nofm.py, production_files/gen1_nofm/) and every output df /
+#         covariance / plot directory gets the suffix '_nofm' (nue_config.py), so nominal results
+#         are never overwritten.
+FM = int(os.environ.get("NUECC_FM", "1"))
+if os.environ.get("NUECC_NO_FM") == "1":     # legacy spelling
+    FM = 0
+APPLY_FLASH_MATCH = bool(FM)
 RUN_TAG = "" if APPLY_FLASH_MATCH else "_nofm"     # file / directory suffix of the no-FM test
 
 # ── Cut names / labels ────────────────────────────────────────────────────────
@@ -85,10 +91,11 @@ CUT_LABELS = [
 THRESH_PRIMARY_SCORE = 0.99     # leading e primary softmax (I1)   >
 THRESH_PID_SCORE     = 0.895      # leading e PID softmax (I1)       >
 THRESH_VERTEX_DIST   = 3.95      # conversion gap [cm]              <
-THRESH_DEDX          = 3.20      # start dE/dx upper edge [MeV/cm]  <   ← re-check after re-scan
+THRESH_DEDX          = 3.2      # start dE/dx upper edge [MeV/cm]  <   ← re-check after re-scan
 THRESH_DEDX_LO       = 1.28      # start dE/dx lower edge [MeV/cm]  >   (0 = no lower edge)
-THRESH_DIR_SPREAD    = 0.50      # directional spread               <   (not used)
-THRESH_AXIAL_SPREAD  = 0.00      # axial spread                     >   (not used)
+THRESH_DIR_SPREAD    = 0.07      # directional spread               <   (not used)
+THRESH_AXIAL_SPREAD  = 0.105      # axial spread                     >   (not used)
+THRESH_FWD_COSTHETA  = 0.0       # leading e reco cosθ              >   (FM = 0 only, see NOFM_EXTRA_CUTS)
 
 # Registry of every shower cut the code knows how to apply:
 #   cut name : (leading-electron column, direction, threshold, table label)
@@ -98,9 +105,21 @@ SHOWER_CUTS = {
     "electron_primary_score": (("primary_scores", "I1"),   ">", THRESH_PRIMARY_SCORE, "Electron primary score"),
     "electron_pid_score"    : (("pid_scores", "I1"),       ">", THRESH_PID_SCORE,     "Electron PID score"),
     "vertex_distance"       : (("vertex_distance", ""),    "<", THRESH_VERTEX_DIST,   "Conversion gap"),
-    "directional_spread"    : (("directional_spread", ""), "<", THRESH_DIR_SPREAD,    "Directional spread"),
-    "axial_spread"          : (("axial_spread", ""),       ">", THRESH_AXIAL_SPREAD,  "Axial spread"),
+    # "directional_spread"    : (("directional_spread", ""), "<", THRESH_DIR_SPREAD,    "Directional spread"),
+    # "axial_spread"          : (("axial_spread", ""),       ">", THRESH_AXIAL_SPREAD,  "Axial spread"),
     "start_dedx"            : (("start_dedx", ""),         "<>", (THRESH_DEDX_LO, THRESH_DEDX), "Start dE/dx"),
+    "forward_electron"      : (("costheta", ""),           ">", THRESH_FWD_COSTHETA,  f"Forward electron (cosθ > {THRESH_FWD_COSTHETA:g})"),
+    # leading primary electron shower fully contained (SPINE particle is_contained: within the
+    # configured margin from the detector walls)
+    "shower_contained"      : (("is_contained", ""),       ">", 0.5,                  "Shower containment"),
+}
+
+# Interaction-level cuts (reco interaction column, same layout as SHOWER_CUTS). Listed in
+# CUT_NAMES_MORE like any other cut; evaluated on the interaction, not on the leading electron.
+INTERACTION_CUTS = {
+    # SPINE interaction is_time_contained: all charge reconstructed in the TPC that physically
+    # produced it (an out-of-time cosmic shifted across the cathode fails). Weaker than containment.
+    "time_contained"        : (("is_time_contained",),     ">", 0.5,                  "Time containment"),
 }
 
 # Cuts applied, in order.  Comment a line out to drop that cut — nothing else
@@ -118,12 +137,45 @@ CUT_NAMES_MORE = [
     "start_dedx",
 ]
 
+# Cuts applied between the topology cut and the shower-quality cuts in BOTH modes (when listed
+# above; none at the moment). The no-FM cuts below are inserted after the last of these.
+# (Containment was tested with FM = 1: time containment removes nothing — the flash match already
+#  rejects out-of-time cosmics — and shower containment costs ~30% of the signal with no purity gain.)
+PRE_SHOWER_CUTS = []
+
+# ── Cuts that exist ONLY in the no-FM test (FM = 0) ──────────────────────────
+# Without the flash match, cosmics pass the selection. These cuts are inserted right after the
+# topology cut, before the shower-quality cuts:
+#   time_contained   : interaction time containment (out-of-time cosmics fail; no signal loss)
+#   shower_contained : leading electron shower contained (removes most remaining cosmics, ~30% signal)
+#   forward_electron : reco cosθ > THRESH_FWD_COSTHETA (cosmic showers are mostly backward)
+# With FM = 1 nothing is inserted, so CUT_NAMES_MORE (and every table / plot / exported sel_*
+# column that loops over it) is the nominal one.
+NOFM_EXTRA_CUTS = ["time_contained", "shower_contained", "forward_electron"]
+EXTRA_CUTS_ACTIVE = [] if APPLY_FLASH_MATCH else list(NOFM_EXTRA_CUTS)
+if EXTRA_CUTS_ACTIVE:
+    _anchor = [c for c in ["single_electron", *PRE_SHOWER_CUTS] if c in CUT_NAMES_MORE][-1]
+    _i = CUT_NAMES_MORE.index(_anchor) + 1
+    CUT_NAMES_MORE[_i:_i] = [c for c in EXTRA_CUTS_ACTIVE if c not in CUT_NAMES_MORE]
+
+# Cuts between the topology cut and the shower-quality cuts, in order (containment, + forward
+# electron when FM = 0), and the stage the shower-quality cuts start from (the last of them, or
+# "single_electron" if there are none). Use SHOWER_START_STAGE instead of hard-coding
+# "single_electron" for "events entering the shower-quality cuts" (threshold scans, N-1 plots, ...).
+_pre = set(PRE_SHOWER_CUTS) | set(EXTRA_CUTS_ACTIVE)
+_k = CUT_NAMES_MORE.index("single_electron") + 1
+while _k < len(CUT_NAMES_MORE) and CUT_NAMES_MORE[_k] in _pre:
+    _k += 1
+TOPO_TO_SHOWER_CUTS = CUT_NAMES_MORE[CUT_NAMES_MORE.index("single_electron") + 1:_k]
+SHOWER_START_STAGE  = CUT_NAMES_MORE[_k - 1]
+
 CUT_LABEL_MAP = dict(zip(CUT_NAMES, CUT_LABELS))
 CUT_LABEL_MAP.update({k: v[3] for k, v in SHOWER_CUTS.items()})
+CUT_LABEL_MAP.update({k: v[3] for k, v in INTERACTION_CUTS.items()})
 
 _unknown = [c for c in CUT_NAMES_MORE if c not in CUT_LABEL_MAP]
 if _unknown:
-    raise ValueError(f"CUT_NAMES_MORE has cuts not defined in SHOWER_CUTS: {_unknown}")
+    raise ValueError(f"CUT_NAMES_MORE has cuts not defined in SHOWER_CUTS / INTERACTION_CUTS: {_unknown}")
 CUT_LABELS_MORE = [CUT_LABEL_MAP[c] for c in CUT_NAMES_MORE]
 
 # ── Photon sideband (the ONLY definition; nue_helpers, nue_syst and nue_analysis all use it) ──
@@ -430,6 +482,14 @@ def leading_primary_electron(evtdf):
     lead_mi = pd.MultiIndex.from_tuples(list(lead_i.values), names=rp_df.index.names)
     lead   = rp_df.loc[lead_mi].copy()
     lead.index = lead_i.index
+    # reco cosθ w.r.t. the beam (z) axis — same value as leading_electron_costheta; used by the
+    # forward_electron cut (FM = 0)
+    mom = [next((c for c in (("momentum", a), ("momentum", b)) if c in lead.columns), None)
+           for a, b in (("x", "I0"), ("y", "I1"), ("z", "I2"))]
+    if all(c is not None for c in mom):
+        v = lead[mom].to_numpy(float)
+        n = np.linalg.norm(v, axis=1)
+        lead[("costheta", "")] = np.where(n > 0, v[:, 2] / np.where(n > 0, n, 1), np.nan)
     return lead
 
 
@@ -491,11 +551,47 @@ def photon_sideband_mask(lead, skip=()):
     return m.fillna(False).astype(bool)
 
 
+def interaction_table(evtdf, cuts=None):
+    """One row per reco interaction with the columns the INTERACTION_CUTS need (index =
+    interaction levels). cuts: restrict to these cut names."""
+    il  = inter_levels(evtdf)
+    ri  = evtdf["rec"]["dlp"]
+    out = {}
+    for name, (col, *_rest) in INTERACTION_CUTS.items():
+        if cuts is not None and name not in cuts:
+            continue
+        m = [c for c in ri.columns if c[0] == col[0]]     # e.g. ('is_time_contained', '', '')
+        if not m:
+            raise KeyError(f"{name}: interaction column {col[0]!r} not in rec.dlp (remake the df?)")
+        out[col] = pd.to_numeric(ri[m[0]], errors="coerce").groupby(level=il).first()
+    return pd.DataFrame(out)
+
+
+def _cut_pass(step, lead, inter=None):
+    """Interaction-level boolean Series: True = the interaction passes `step` (shower cuts on the
+    leading primary electron `lead`, INTERACTION_CUTS on the interaction table `inter`)."""
+    if step in INTERACTION_CUTS:
+        col, cdir, thr, _ = INTERACTION_CUTS[step]
+        if inter is None or col not in inter.columns:
+            raise KeyError(f"{step}: needs interaction_table(evtdf) with column {col}")
+        return _compare(step, inter[col], cdir, thr)
+    return _shower_cut_pass(step, lead)
+
+
+def _compare(step, v, cdir, thr):
+    if cdir == "<>":
+        lo, hi = thr
+        return (v > lo) & (v < hi)
+    if cdir not in (">", "<"):
+        raise ValueError(f"{step}: unknown cut direction {cdir!r}")
+    return (v > thr) if cdir == ">" else (v < thr)
+
+
 def _shower_cut_pass(step, lead):
     """Interaction-level boolean Series: True = leading primary electron passes `step`."""
     if step not in SHOWER_CUTS:
         raise ValueError(f"Unknown shower quality cut: {step!r} "
-                         f"(defined: {list(SHOWER_CUTS)})")
+                         f"(defined: {list(SHOWER_CUTS)} + interaction cuts {list(INTERACTION_CUTS)})")
     col, cdir, thr, _ = SHOWER_CUTS[step]
     if col not in lead.columns:
         raise KeyError(f"{step}: column {col} not in reco particle columns")
@@ -506,6 +602,27 @@ def _shower_cut_pass(step, lead):
     if cdir not in (">", "<"):
         raise ValueError(f"{step}: unknown cut direction {cdir!r}")
     return (v > thr) if cdir == ">" else (v < thr)
+
+
+def add_extra_cuts(evtdf, cut_flow):
+    """
+    Copy of a build_cut_flow result (stages up to single_electron) with the cuts between the
+    topology and the shower-quality cuts (TOPO_TO_SHOWER_CUTS: containment, + forward electron
+    when FM = 0) appended, so cut_flow[SHOWER_START_STAGE] exists. Unchanged if there are none.
+    """
+    if not TOPO_TO_SHOWER_CUTS or all(c in cut_flow for c in TOPO_TO_SHOWER_CUTS):
+        return cut_flow
+    out       = dict(cut_flow)
+    lead      = leading_primary_electron(evtdf)
+    inter     = interaction_table(evtdf)
+    row_inter = evtdf.index.droplevel(-1)
+    current   = out["single_electron"]["inter_index"]
+    for step in TOPO_TO_SHOWER_CUTS:
+        ok      = _cut_pass(step, lead, inter).fillna(False).astype(bool)
+        current = current.intersection(ok[ok].index)
+        out[step] = {"inter_index": current,
+                     "particle_mask": pd.Series(row_inter.isin(current), index=evtdf.index)}
+    return out
 
 
 # ── Extended cut flow (shower quality) ───────────────────────────────────────
@@ -527,12 +644,13 @@ def shower_qual_cuts(evtdf, flash_times_df=None):
         return cut_flow
 
     lead    = leading_primary_electron(evtdf)
-    steps   = tqdm(additional_cuts, desc="Shower quality cuts", leave=True)
+    inter   = interaction_table(evtdf, cuts=additional_cuts)
+    steps   = tqdm(additional_cuts, desc="Containment + shower quality cuts", leave=True)
     current = cut_flow["single_electron"]["inter_index"]
 
     for step in steps:
         steps.set_postfix(n=len(current))
-        ok      = _shower_cut_pass(step, lead)
+        ok      = _cut_pass(step, lead, inter).fillna(False).astype(bool)
         current = current.intersection(ok[ok].index)
         cut_flow[step] = {
             "inter_index":   current,
@@ -737,3 +855,12 @@ def true_leading_electron_costheta(evtdf):
     cos     = gpz / np.sqrt(gpx**2 + gpy**2 + gpz**2)
     idx_max = tp.energy_init[m].groupby(level=il).idxmax().dropna()
     return cos.loc[idx_max].set_axis(idx_max.index)
+
+def cut_signature():
+    """What defines the selection: FM, the cut list and every threshold. Written next to the
+    selection file by nue_selection.ipynb and checked by nue_helpers.load_sel_topo, so a selection
+    file made with other cuts than the ones now applied to data (live) is caught."""
+    return dict(FM=int(FM), cuts=list(CUT_NAMES_MORE),
+                thresholds={k: v for k, v in sorted(globals().items())
+                            if k.startswith('THRESH_') and isinstance(v, (int, float))},
+                sideband_stage=SIDEBAND_STAGE)

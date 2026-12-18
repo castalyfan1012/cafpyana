@@ -875,10 +875,10 @@ def plot_slices(binning, steps=(), points=None, bands=(), chi2=None, ylabel='', 
             v = np.asarray(v)[b]
             if outer is not None:
                 ax.errorbar(ctr, v, yerr=np.asarray(outer)[b], fmt='none', ecolor=kw.get('color', 'k'),
-                            capsize=3, lw=1)
+                            capsize=5, capthick=1, lw=1)          # outer: wide thin caps
                 top = max(top, np.max(v + np.asarray(outer)[b]))
-            ax.errorbar(ctr, v, yerr=np.asarray(inner)[b], **{'fmt': 'ko', 'ms': 4, 'capsize': 0,
-                                                              'lw': 2, **kw})
+            ax.errorbar(ctr, v, yerr=np.asarray(inner)[b], **{'fmt': 'ko', 'ms': 4, 'capsize': 2.5,
+                                                              'capthick': 2, 'lw': 2, **kw})   # inner: short thick caps
             top = max(top, np.max(v + np.asarray(inner)[b]))
         ax.set_xlim(e[0], e[-1]); ax.set_ylim(0, top * 1.45 if top > 0 else 1)
         ax.set_title(binning.slice_label(i), fontsize=10)
@@ -916,9 +916,11 @@ def plot_serial(ax, vcfg, steps=(), points=None, bands=(), chi2=None, ylabel='',
     if points is not None:
         v, inner, outer, kw = points
         if outer is not None:
-            ax.errorbar(c, v, yerr=outer, fmt='none', ecolor=kw.get('color', 'k'), capsize=3, lw=1)
+            ax.errorbar(c, v, yerr=outer, fmt='none', ecolor=kw.get('color', 'k'), capsize=5, capthick=1,
+                        lw=1)                                           # outer: wide thin caps
             top = max(top, np.max(np.asarray(v) + outer))
-        ax.errorbar(c, v, yerr=inner, **{'fmt': 'ko', 'ms': 4, 'capsize': 0, 'lw': 2, **kw})
+        ax.errorbar(c, v, yerr=inner, **{'fmt': 'ko', 'ms': 4, 'capsize': 2.5, 'capthick': 2, 'lw': 2,
+                                         **kw})                         # inner: short thick caps
         top = max(top, np.max(np.asarray(v) + inner))
     if logy:
         pos = [np.min(np.asarray(v)[np.asarray(v) > 0]) for v, _ in steps if np.any(np.asarray(v) > 0)]
@@ -948,10 +950,11 @@ def plot_cov_slices(cov, cv, binning, vcfg, chi2=None, unit='', title=''):
     mats = [(cov, f'Covariance {unit}', 'viridis', None, None),
             (frac_cov(cov, cv), 'Fractional covariance', 'viridis', None, None),
             (corr_from_cov(cov), 'Correlation', 'RdBu_r', -1, 1)]
+    cbar = [f'Covariance {unit}', r'Fractional covariance  (diag = frac. unc.$^2$)', 'Correlation coefficient']
     fig_all, axes = plt.subplots(1, 3, figsize=(20, 5.6))
-    for ax, (M, lab, cmap, lo, hi) in zip(axes, mats):
+    for ax, (M, lab, cmap, lo, hi), cbl in zip(axes, mats, cbar):
         plot_matrix(ax, M, vcfg, cmap=cmap, vmin=lo, vmax=hi, title=lab, annotate=False,
-                    xlabel=vcfg.xlabel_true, ylabel=vcfg.xlabel_true)
+                    xlabel=vcfg.xlabel_true, ylabel=vcfg.xlabel_true, cbar_label=cbl)
     fig_all.suptitle(title + (f"   ({chi2_text(chi2['all'])})" if chi2 is not None else ''), y=1.03)
     fig_all.tight_layout()
 
@@ -965,7 +968,7 @@ def plot_cov_slices(cov, cv, binning, vcfg, chi2=None, unit='', title=''):
             Mb = M[b, b]
             im = ax.imshow(Mb, origin='lower', cmap=cmap, vmin=lo, vmax=hi, aspect='auto',
                            extent=[0, Mb.shape[1], 0, Mb.shape[0]])
-            plt.colorbar(im, ax=ax)
+            plt.colorbar(im, ax=ax, label=cbar[j])
             n = Mb.shape[0]
             ax.set_xticks(np.arange(n + 1)); ax.set_xticklabels(lab, fontsize=8)
             ax.set_yticks(np.arange(n + 1)); ax.set_yticklabels(lab, fontsize=8)
