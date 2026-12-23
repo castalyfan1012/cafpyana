@@ -46,34 +46,61 @@ SAMPLES = {
     'wiremod_yz':       ('sbnd_run1_detvar_wiremod_yz',       'data', 'v0.17.1', 'WireMod in (y, z) [data-mode processing]'),
 }
 
-# Pseudo-CV for the v0.17.1 modifier samples: midpoint of the +-5% gain pair
-CV17 = ('gain_mid', ('p5_gain', 'm5_gain'))
+# ── Flash-match problem (found 2026-12-23) ──────────────────────────────────────────────────────────
+# cv, dent, sce0x, sce2x and charge_scale were reconstructed with a different flash-match (OpT0)
+# configuration: flash_scores = -1 for every matched interaction and the light hypothesis is ~8x
+# lower (median hypo PE ~800 vs ~6700). The neutrino is then flash-matched for only 34-45 % of the
+# true signal (98 % in the nominal MC and in p5/m5_gain, smear15, mattmod_yz), so with the nominal
+# flash-match cut these samples lose 2/3 of the signal for a reason that has nothing to do with the
+# detector variation (it gave charge_scale -68 %, sce -20 %).
+# -> those variations are compared WITHOUT the flash-match cut: dfs made with nueCC_detvar_mc_nofm.py
+#    (tables '<key>_nofm'), selected with exactly the nominal cuts except that the valid_flashmatch
+#    stage passes everything (make_detvar_selection.py --no-fm). Background shifts of no-FM tables use
+#    the neutrino backgrounds only (truth_cat 1-6): without the flash match the cosmic content is not
+#    the one of the analysis.
+# build_detsys_covariances.py refuses any table whose true-signal preselection efficiency is below
+# PRESEL_EFF_MIN (nominal ~0.97, broken flash match ~0.33).
+PRESEL_EFF_MIN = 0.85
+NOFM = '_nofm'                       # table-name suffix of the no-FM selection
 
-# Variations that enter the covariance (unisims, Lynn Tung technote Eq. 8 convention):
-#   kind 'single': shift = rate(var) / rate(cv) - 1                          (1 universe)
-#   kind 'pair'  : shift = (rate(+) - rate(-)) / (rate(+) + rate(-))       (+-1 sigma pair)
-# enabled = in the total; the others are only reported (cross-checks / not usable yet).
+# Pseudo-CVs: mean of the +-5 % gain pair = the unmodified v0.17.1 reconstruction (no v0.17.1 CV exists)
+PSEUDO_CV = {'gain_mid':      ('p5_gain', 'm5_gain'),
+             'gain_mid_nofm': ('p5_gain_nofm', 'm5_gain_nofm')}
+CV17 = ('gain_mid', PSEUDO_CV['gain_mid'])           # (backward compatibility)
+
+# Variations (unisims, L. Tung technote Eq. 8):
+#   kind 'single': shift = rate(var) / rate(cv) - 1                      (1 universe)
+#   kind 'pair'  : shift = (rate(+) - rate(-)) / (rate(+) + rate(-))   (+-1 sigma pair, 1 universe)
+# Names are TABLE names (sample key, + '_nofm' for the no-FM selection). enabled = in the total.
 VARIATIONS = {
-    'dent':         dict(kind='single', var='dent',         cv='cv',       enabled=True,
-                         label='DENT (E-field / drift)'),
-    'sce':          dict(kind='pair',   plus='sce2x',       minus='sce0x', enabled=True,
-                         label='Space charge (0x / 2x)'),
-    'gain':         dict(kind='pair',   plus='p5_gain',     minus='m5_gain', enabled=True,
+    # nominal selection (flash match fine in these samples)
+    'gain':         dict(kind='pair',   plus='p5_gain',  minus='m5_gain',      enabled=True,
                          label='Gain (+-5%)'),
-    'charge_scale': dict(kind='single', var='charge_scale', cv='gain_mid', enabled=True,
-                         label='Charge scale'),
-    'smear15':      dict(kind='single', var='smear15',      cv='gain_mid', enabled=True,
+    'smear15':      dict(kind='single', var='smear15',    cv='gain_mid',      enabled=True,
                          label='Charge smearing (15%)'),
-    'mattmod_yz':   dict(kind='single', var='mattmod_yz',   cv='gain_mid', enabled=True,
+    'mattmod_yz':   dict(kind='single', var='mattmod_yz', cv='gain_mid',      enabled=True,
                          label='MattMod YZ'),
-    # cross-check: second DENT production (lite) — NOT added on top of 'dent' (same physics)
-    'newdent':      dict(kind='single', var='newdent',      cv='newcv',    enabled=False,
+    # no-FM selection (flash match broken in these samples)
+    'dent':         dict(kind='single', var='dent_nofm',  cv='cv_nofm',       enabled=True,
+                         label='DENT (E-field / drift), no FM'),
+    'sce':          dict(kind='pair',   plus='sce2x_nofm', minus='sce0x_nofm', enabled=True,
+                         label='Space charge (0x / 2x), no FM'),
+    'charge_scale': dict(kind='single', var='charge_scale_nofm', cv='gain_mid_nofm', enabled=True,
+                         label='Charge scale, no FM'),
+    # record only: the same three with the flash-match cut (refused by the PRESEL_EFF_MIN guard)
+    'dent_fm':         dict(kind='single', var='dent', cv='cv', enabled=False,
+                            label='DENT with FM [flash match broken]'),
+    'sce_fm':          dict(kind='pair', plus='sce2x', minus='sce0x', enabled=False,
+                            label='SCE with FM [flash match broken]'),
+    'charge_scale_fm': dict(kind='single', var='charge_scale', cv='gain_mid', enabled=False,
+                            label='Charge scale with FM [flash match broken]'),
+    # cross-check / not usable yet
+    'newdent':      dict(kind='single', var='newdent', cv='newcv', enabled=False,
                          label='DENT SystVar2 (cross-check)'),
-    # WireMod: data-mode processing (no truth, no matching CV) — needs an MC-mode reprocessing
     'wiremod_xthetaxw': dict(kind='single', var='wiremod_xthetaxw', cv=None, enabled=False,
-                             label='WireMod x-thetaXW (not usable yet)'),
-    'wiremod_yz':       dict(kind='single', var='wiremod_yz',       cv=None, enabled=False,
-                             label='WireMod YZ (not usable yet)'),
+                             label='WireMod x-thetaXW (data mode, not usable yet)'),
+    'wiremod_yz':       dict(kind='single', var='wiremod_yz', cv=None, enabled=False,
+                             label='WireMod YZ (data mode, not usable yet)'),
 }
 
 # where make_detvar_selection.py writes / build_detsys_covariances.py reads
@@ -82,19 +109,25 @@ DF_DIR  = f'{PROD_DETVAR}/detvar_dfs'      # <DF_DIR>/<key>/detvar_<key>.df  (ru
 SEL_DIR = f'{PROD_DETVAR}/detvar_sel'      # <SEL_DIR>/<key>_sel.pkl, <key>_meta.json (small)
 
 
-def df_path(key):
-    return f'{DF_DIR}/{key}/detvar_{key}.df'
+def split_table(name):
+    """table name -> (sample key, flash-match applied)."""
+    return (name[:-len(NOFM)], False) if name.endswith(NOFM) else (name, True)
+
+
+def df_path(name):
+    """df of a table: <DF_DIR>/<table>/detvar_<table>.df  (e.g. cv, cv_nofm)."""
+    return f'{DF_DIR}/{name}/detvar_{name}.df'
 
 
 def needed_samples(only_enabled=True):
-    """Sample keys the enabled variations need (incl. the gain pair for the v0.17.1 pseudo-CV)."""
+    """Table names the (enabled) variations need, pseudo-CVs resolved to their gain pair."""
     keys = set()
     for v in VARIATIONS.values():
         if only_enabled and not v['enabled']:
             continue
         for k in (v.get('var'), v.get('plus'), v.get('minus'), v.get('cv')):
-            if k == CV17[0]:
-                keys.update(CV17[1])
+            if k in PSEUDO_CV:
+                keys.update(PSEUDO_CV[k])
             elif k:
                 keys.add(k)
     return sorted(keys)

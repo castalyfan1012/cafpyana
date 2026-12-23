@@ -17,6 +17,10 @@ Method (unisim, as in the L. Tung nueCC technote, section 3.4 / Eq. 8):
     covariance = outer(d, d) per variation (1 universe), summed into the 'detsys' family.
     Detector effects change the response, so the signal enters as an event-rate change (no
     xsec-mode correction; the true distribution is the same in every DetVar sample).
+  * Flash match: samples reconstructed with the broken flash-match configuration are compared with
+    the no-FM selection (tables '<key>_nofm', see detvar_samples.py); a table whose true-signal
+    preselection efficiency is below detvar_samples.PRESEL_EFF_MIN is refused, and so is every
+    variation that uses it. No-FM tables: background = neutrino backgrounds only (truth_cat 1-6).
   * MC statistics of the comparison: 200 bootstrap replicas with Poisson(1) weights that are a
     deterministic function of (run, subrun, event) — the same event gets the same weight in a
     variation and in its CV, so the shared statistics cancel and only the real change remains.
@@ -88,8 +92,14 @@ def load_sample(key):
               + t['evt'].to_numpy(np.uint64))
     else:                                                    # no header: independent per sample
         ek = np.uint64(hash(name) % 2**31) * np.uint64(2**32) + np.arange(len(t), dtype=np.uint64)
+    fm = bool(meta.get('flash_match', DS.split_table(name)[1]))
+    eff = meta.get('presel_eff')
+    if eff is None and os.path.exists(f'{args.sel_dir}/{name}_true_sig.pkl'):   # tables made before 2026-12-23
+        ts = pd.read_pickle(f'{args.sel_dir}/{name}_true_sig.pkl')
+        eff = float(ts['sel_precut'].mean()) if 'sel_precut' in ts and len(ts) else None
+    bad = (eff is not None and eff < DS.PRESEL_EFF_MIN)
     return dict(key=key, table=name, meta=meta, df=t, ek=ek, pot=float(meta['pot']),
-                mc=meta.get('mode') == 'mc')
+                mc=meta.get('mode') == 'mc', fm=fm, presel_eff=eff, bad=bad)
 
 
 def splitmix(x):
@@ -122,7 +132,7 @@ def rates(s, vcfg, W):
     masks = {'tot': ok}
     if s['mc']:
         masks['sig'] = ok & (cat == 0)
-        masks['bkg'] = ok & (cat >= 1) & (cat <= 7)
+        masks['bkg'] = ok & (cat >= 1) & (cat <= (7 if s['fm'] else 6))   # no-FM: neutrino bkg only
     out = {}
     for c, m in masks.items():
         h0 = np.histogram(x[m], bins=bins)[0] / s['pot']
@@ -136,28 +146,39 @@ def main():
     keys = set(DS.needed_samples(only_enabled=False))
     S = {k: load_sample(k) for k in sorted(keys)}
     have = {k for k, v in S.items() if v is not None}
-    print(f'DetVar selection tables in {args.sel_dir}:')
+    print(f'DetVar selection tables in {args.sel_dir}:   (presel eff = true signal passing the preselection;'
+          f' < {DS.PRESEL_EFF_MIN} = flash match broken -> refused)')
     for k in sorted(keys):
         s = S[k]
-        print(f'  {k:<17s} ' + ('missing' if s is None else
+        print(f'  {k:<19s} ' + ('missing' if s is None else
               f"POT {s['pot']:.3e}  selected {len(s['df']):>7,}"
               + (f"  signal {int((s['df']['truth_cat'] == 0).sum()):>6,}" if s['mc'] else '  (data mode, no truth)')
+              + (f"  presel eff {s['presel_eff']:.2f}" if s['presel_eff'] is not None else '')
+              + ('  << REFUSED (flash match broken)' if s['bad'] else '')
               + (f"  [as table '{s['table']}']" if s['table'] != k else '')))
     W = {k: boot_weights(S[k]['ek'], args.n_boot) for k in have}
 
     shifts, info = {}, {}
     for vcfg in COV_VAR_CFGS:
         R = {k: rates(S[k], vcfg, W[k]) for k in have}
-        a, b = DS.CV17[1]
-        if a in R and b in R:                                 # v0.17.1 pseudo-CV
-            R[DS.CV17[0]] = {c: (0.5 * (R[a][c][0] + R[b][c][0]), 0.5 * (R[a][c][1] + R[b][c][1]))
-                             for c in R[a] if c in R[b]}
+        for pcv, (a, b) in DS.PSEUDO_CV.items():              # v0.17.1 pseudo-CVs (gain midpoint)
+            if a in R and b in R:
+                R[pcv] = {c: (0.5 * (R[a][c][0] + R[b][c][0]), 0.5 * (R[a][c][1] + R[b][c][1]))
+                          for c in R[a] if c in R[b]}
         for name, v in DS.VARIATIONS.items():
             need = [v['plus'], v['minus']] if v['kind'] == 'pair' else [v['var'], v['cv']]
             if any(n is None or n not in R for n in need):
                 miss = [n for n in need if n is None or n not in R]
                 info.setdefault(name, dict(v, status=f'missing {miss}'))
                 continue
+            tabs = [t for n in need for t in DS.PSEUDO_CV.get(n, (n,))]
+            refused = [t for t in tabs if S[t]['bad']]
+            if refused:
+                effs = ', '.join('%.2f' % S[t]['presel_eff'] for t in refused)
+                info[name] = dict(v, status=f'refused: flash match broken in {refused} (presel eff {effs})')
+                continue
+            if len({S[t]['fm'] for t in tabs}) > 1:
+                raise RuntimeError(f'{name}: mixes FM and no-FM tables {tabs}')
             A, B = R[need[0]], R[need[1]]
             st = dict(v, status='ok', samples=need)
             for c in ('sig', 'bkg', 'tot'):
@@ -169,9 +190,11 @@ def main():
                         f0, fb = (a0 - b0) / (a0 + b0), (ab - bb) / (ab + bb)
                     else:
                         f0, fb = a0 / b0 - 1, ab / bb - 1
-                f0, fb = np.nan_to_num(f0), np.nan_to_num(fb)
+                f0 = np.where(np.isfinite(f0), f0, 0.0)              # empty CV bin -> no shift
+                fb = np.where(np.isfinite(fb), fb, np.nan)
                 shifts[f'{name}__{vcfg.name}__{c}'] = f0
-                shifts[f'{name}__{vcfg.name}__{c}_err'] = fb.std(axis=0)
+                with np.errstate(invalid='ignore'):
+                    shifts[f'{name}__{vcfg.name}__{c}_err'] = np.nan_to_num(np.nanstd(fb, axis=0))
                 if c != 'tot':                               # norm. shift of the total rate
                     with np.errstate(divide='ignore', invalid='ignore'):
                         if v['kind'] == 'pair':
@@ -181,10 +204,12 @@ def main():
                     st.setdefault('norm', {})[f'{vcfg.name}_{c}'] = float(n0)
             info[name] = st
         # diagnostic: SPINE v0.17.1 (gain midpoint) vs v0.10.9 DetVar CV
-        if DS.CV17[0] in R and 'cv' in R and 'sig' in R['cv']:
-            for c in ('sig', 'bkg'):
-                with np.errstate(divide='ignore', invalid='ignore'):
-                    shifts[f'spine_version__{vcfg.name}__{c}'] = np.nan_to_num(R[DS.CV17[0]][c][0] / R['cv'][c][0] - 1)
+        for pcv, cvk in (('gain_mid_nofm', 'cv_nofm'), ('gain_mid', 'cv')):
+            if pcv in R and cvk in R and 'sig' in R[cvk] and not S[cvk]['bad']:
+                for c in ('sig', 'bkg'):
+                    with np.errstate(divide='ignore', invalid='ignore'):
+                        shifts[f'spine_version__{vcfg.name}__{c}'] = np.nan_to_num(R[pcv][c][0] / R[cvk][c][0] - 1)
+                break
 
     os.makedirs(args.out, exist_ok=True)
     np.savez(f'{args.out}/detsys_shifts.npz', **shifts,

@@ -15,7 +15,9 @@ one sub-key (~1-2 GB), never the whole df.
 Usage (from analysis_village/nueCC):
     python3 detvar/make_detvar_selection.py --key cv
     python3 detvar/make_detvar_selection.py --key dent --df /path/to/detvar_dent.df
-    python3 detvar/make_detvar_selection.py --all            # every sample whose df exists
+    python3 detvar/make_detvar_selection.py --all            # every table whose df exists
+    python3 detvar/make_detvar_selection.py --key cv_nofm    # no-FM table (df from nueCC_detvar_mc_nofm.py):
+                                                             # nominal cuts, valid_flashmatch passes all
     python3 detvar/make_detvar_selection.py --key test --df <nominal mc df> --max-subkeys 1
 """
 import argparse, gc, json, os, sys, time, warnings
@@ -121,14 +123,23 @@ def cut_flow_names(tab):
 
 
 def make_selection(key, path, out_dir, max_subkeys=None, mode=None):
-    mode = mode or DS.SAMPLES.get(key, (None, 'mc'))[1]
+    sample, fm = DS.split_table(key)
+    mode = mode or DS.SAMPLES.get(sample, (None, 'mc'))[1]
+    ns.APPLY_FLASH_MATCH = fm            # no-FM table: same cuts, valid_flashmatch passes everything
+    try:
+        return _make_selection(key, path, out_dir, max_subkeys, mode, fm)
+    finally:
+        ns.APPLY_FLASH_MATCH = True
+
+
+def _make_selection(key, path, out_dir, max_subkeys, mode, fm):
     if not os.path.exists(path):
         raise FileNotFoundError(f'{path} not found — make it with run_df_maker.py (see detvar/README.md)')
     keys = _discover_subkeys(path, 'evt')
     if max_subkeys:
         keys = keys[:max_subkeys]
     t0 = time.time()
-    print(f'[{key}] {path}  ({len(keys)} evt sub-keys, {mode} mode)')
+    print(f'[{key}] {path}  ({len(keys)} evt sub-keys, {mode} mode, flash match {"applied" if fm else "NOT applied"})')
     tabs, sigs = [], []
     for i, kk in enumerate(keys):
         k = int(kk.rsplit('_', 1)[-1])
@@ -151,11 +162,12 @@ def make_selection(key, path, out_dir, max_subkeys=None, mode=None):
     if true_sig is not None:
         true_sig.to_pickle(f'{out_dir}/{key}_true_sig.pkl')
     final = f'sel_{ns.CUT_NAMES_MORE[-1]}'
-    meta = dict(key=key, df=path, mode=mode, pot=pot, pot_key=pot_key, n_subkeys=len(keys),
+    meta = dict(key=key, df=path, mode=mode, flash_match=fm, pot=pot, pot_key=pot_key, n_subkeys=len(keys),
                 partial=bool(max_subkeys), final_stage=final, cut_signature=ns.cut_signature(),
                 n_presel=int(len(tab)), n_selected=int(tab[final].sum()),
                 n_selected_signal=int((tab[final] & (tab['truth_cat'] == 0)).sum()) if mode == 'mc' else None,
                 n_true_signal=int(len(true_sig)) if true_sig is not None else None,
+                presel_eff=float(true_sig['sel_precut'].mean()) if true_sig is not None and len(true_sig) else None,
                 made=time.strftime('%Y-%m-%d %H:%M'))
     json.dump(meta, open(f'{out_dir}/{key}_meta.json', 'w'), indent=1)
     print(f'[{key}] POT {pot:.3e}   selected {meta["n_selected"]:,}'
@@ -166,7 +178,7 @@ def make_selection(key, path, out_dir, max_subkeys=None, mode=None):
 
 if __name__ == '__main__':
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument('--key', help='sample key (see detvar_samples.SAMPLES)')
+    ap.add_argument('--key', help="table: sample key (detvar_samples.SAMPLES), + '_nofm' for the no-FM df")
     ap.add_argument('--df', default=None, help='df path (default detvar_samples.df_path(key))')
     ap.add_argument('--all', action='store_true', help='every sample of the catalog whose df exists')
     ap.add_argument('--out', default=DS.SEL_DIR)
@@ -174,12 +186,13 @@ if __name__ == '__main__':
     ap.add_argument('--mode', choices=['mc', 'data'], default=None)
     ap.add_argument('--redo', action='store_true', help='remake tables that already exist')
     a = ap.parse_args()
-    todo = ([(k, DS.df_path(k)) for k in DS.SAMPLES] if a.all else [(a.key, a.df or DS.df_path(a.key))])
+    todo = ([(t, DS.df_path(t)) for k in DS.SAMPLES for t in (k, k + DS.NOFM)] if a.all
+            else [(a.key, a.df or DS.df_path(a.key))])
     if not a.all and not a.key:
         ap.error('give --key or --all')
     for k, p in todo:
         if a.all and not os.path.exists(p):
-            print(f'[{k}] no df yet ({p}) — skipped'); continue
+            continue
         if not a.redo and os.path.exists(f'{a.out}/{k}_meta.json'):
             m = json.load(open(f'{a.out}/{k}_meta.json'))
             if m.get('cut_signature') == ns.cut_signature() and m.get('df') == p and not m.get('partial'):

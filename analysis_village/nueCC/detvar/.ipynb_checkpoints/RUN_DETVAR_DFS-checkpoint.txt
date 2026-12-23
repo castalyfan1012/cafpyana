@@ -141,3 +141,17 @@ python3 detvar/build_detsys_covariances.py
  * After ANY change to the cuts: rerun step 4 (selection only; reuse the merged dfs if
    they are still there, otherwise re-merge) and step 5.
    make_detvar_selection.py skips tables that are already up to date.
+
+
+
+
+
+cv: 31096044.0@jobsub04.fnal.gov     /pnfs/sbnd/scratch/users/castalyf/cafpyana_out/dfs/2026_12_18_181613__detvar_cv/*.df
+dent: 31334177.0@jobsub05     /pnfs/sbnd/scratch/users/castalyf/cafpyana_out/dfs/2026_12_18_181720__detvar_dent/*.df
+sce0x: 31334192.0@jobsub05    /pnfs/sbnd/scratch/users/castalyf/cafpyana_out/dfs/2026_12_18_181825__detvar_sce0x/*.df
+sce2x: 73121201.0@jobsub03     /pnfs/sbnd/scratch/users/castalyf/cafpyana_out/dfs/2026_12_18_182042__detvar_sce2x/*.df
+p5_gain: 31096160.0@jobsub04     /pnfs/sbnd/scratch/users/castalyf/cafpyana_out/dfs/2026_12_18_182226__detvar_p5_gain/*.df    
+m5_gain:    /pnfs/sbnd/scratch/users/castalyf/cafpyana_out/dfs/2026_12_18_182438__detvar_m5_gain/*.df
+charge_scale: 94832903.0@jobsub02   /pnfs/sbnd/scratch/users/castalyf/cafpyana_out/dfs/2026_12_18_182654__detvar_charge_scale/*.df
+smear15: 87841776.0@jobsub01     /pnfs/sbnd/scratch/users/castalyf/cafpyana_out/dfs/2026_12_18_182836__detvar_smear15/*.df
+mattmod_yz: 73121403.0@jobsub03    /pnfs/sbnd/scratch/users/castalyf/cafpyana_out/dfs/2026_12_18_183054__detvar_mattmod_yz/*.df
